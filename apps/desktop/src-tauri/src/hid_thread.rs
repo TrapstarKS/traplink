@@ -1,12 +1,37 @@
-use std::sync::{
-    atomic::{AtomicUsize, Ordering},
-    mpsc, Mutex, OnceLock,
+use std::{
+    cell::RefCell,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc, Mutex, OnceLock,
+    },
 };
 
 type Job = Box<dyn FnOnce() + Send>;
 
 static WORKER: OnceLock<Option<Mutex<mpsc::Sender<Job>>>> = OnceLock::new();
 static PENDING: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// One long-lived hidapi context per thread (in practice the HID thread). Creating a
+    /// context enumerates every HID device, so it is created once and refreshed on demand.
+    static API: RefCell<Option<hidapi::HidApi>> = const { RefCell::new(None) };
+}
+
+/// Runs `f` with this thread's hidapi context. `fresh` is true when the context was just
+/// created, so its device list is already current. `f` must not call `with_api` again.
+pub fn with_api<R>(f: impl FnOnce(&mut hidapi::HidApi, bool) -> R) -> hidapi::HidResult<R> {
+    API.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let fresh = slot.is_none();
+        if fresh {
+            *slot = Some(hidapi::HidApi::new()?);
+        }
+        match slot.as_mut() {
+            Some(api) => Ok(f(api, fresh)),
+            None => Err(hidapi::HidError::InitializationError),
+        }
+    })
+}
 
 /// Counts a job from submission until it finishes (or is dropped unrun).
 struct Pending;
@@ -71,6 +96,20 @@ mod tests {
             super::run(|| std::thread::current().name().map(String::from)).unwrap(),
             Some("traplink-hid".into())
         );
+    }
+
+    #[test]
+    fn hidapi_context_is_created_once_and_reused() {
+        let fresh = super::run(|| {
+            [
+                super::with_api(|_, fresh| fresh).unwrap(),
+                super::with_api(|_, fresh| fresh).unwrap(),
+            ]
+        })
+        .unwrap();
+        // Another test may have created the HID thread's context first, so only the
+        // second call is certain.
+        assert!(!fresh[1]);
     }
 
     #[test]

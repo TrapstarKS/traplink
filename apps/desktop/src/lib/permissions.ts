@@ -19,7 +19,8 @@ export async function allowLocally(peerId: string, features: PeerFeature[]): Pro
     if (missing.length) {
       const settings: Settings = { ...snapshot.settings };
       for (const feature of missing) settings[globalSwitch[feature]] = true;
-      await nativeCommand("update_settings", { settings, base: snapshot.settings });
+      // Nothing here reads a new snapshot, so skip building one.
+      await nativeCommand<Settings>("save_settings", { settings, base: snapshot.settings });
     }
     const current = permissionsOf(peer);
     const next: PeerPermissions = {

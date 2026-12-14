@@ -29,6 +29,8 @@ use uuid::Uuid;
 
 const MAX_FRAME: usize = 65_535;
 const MAX_FILE: u64 = 128 * 1024 * 1024;
+/// Room for PNG headers, chunk and zlib framing beyond the pixel rows.
+const PNG_FRAMING: u64 = 1024 * 1024;
 const CHUNK: usize = 24 * 1024;
 const MAX_CLIPBOARD: usize = 24 * 1024;
 const TRANSFER_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -320,6 +322,8 @@ struct PeerClipboard {
     /// clipboard, so it knows that copy is still here. A copy it sent may
     /// since have been replaced on the peer without TrapLink seeing it.
     received: bool,
+    /// The clipboard's change counter while it held a picture from `synced`.
+    unchanged_since: Option<u64>,
 }
 
 /// Remembers per peer what the last clipboard transfer left on both computers.
@@ -337,9 +341,39 @@ impl ClipboardLedger {
             })
         })
     }
-    fn record(&self, peer: &str, synced: Vec<ClipboardDigest>, received: bool) {
+    /// Whether the clipboard still holds the picture both computers have,
+    /// judged by the change counter alone, so the share needs no read.
+    fn unchanged(&self, peer: &str, sequence: u64) -> bool {
+        self.0.lock().is_ok_and(|peers| {
+            peers
+                .get(peer)
+                .is_some_and(|p| p.unchanged_since == Some(sequence))
+        })
+    }
+    /// `current` is what the clipboard holds now, with the change counter
+    /// read along with it.
+    fn record(
+        &self,
+        peer: &str,
+        synced: Vec<ClipboardDigest>,
+        received: bool,
+        current: Option<(&ClipboardDigest, Option<u64>)>,
+    ) {
+        // Only a picture may skip the read: text this computer sent is always
+        // sent again, and copied files can change on disk while the clipboard
+        // stays the same.
+        let unchanged_since = current
+            .filter(|(digest, _)| matches!(digest, ClipboardDigest::Image { .. }))
+            .and_then(|(_, sequence)| sequence);
         if let Ok(mut peers) = self.0.lock() {
-            peers.insert(peer.to_owned(), PeerClipboard { synced, received });
+            peers.insert(
+                peer.to_owned(),
+                PeerClipboard {
+                    synced,
+                    received,
+                    unchanged_since,
+                },
+            );
         }
     }
 }
@@ -418,8 +452,18 @@ impl FlowPacket {
 
 #[derive(Clone, Serialize, Deserialize)]
 pub enum ClipboardFormat {
-    Image { width: usize, height: usize },
+    /// Raw RGBA, as every rich peer accepts.
+    Image {
+        width: usize,
+        height: usize,
+    },
     Files(Vec<(String, u64)>),
+    /// A PNG of a `width` by `height` picture. Only sent to peers at
+    /// `link::PNG_CLIPBOARD` or later: older ones cannot parse it.
+    Png {
+        width: usize,
+        height: usize,
+    },
 }
 
 impl ClipboardFormat {
@@ -430,6 +474,22 @@ impl ClipboardFormat {
                     && *height > 0
                     && width.checked_mul(*height).and_then(|n| n.checked_mul(4))
                         == usize::try_from(bytes).ok()
+            }
+            // The decoded picture is held to the same limit as a raw one. A received PNG
+            // is staged in memory, so its size must also fit the declared picture: even
+            // a 16-bit PNG that did not compress at all only adds a byte per row and a
+            // little zlib and chunk framing.
+            Self::Png { width, height } => {
+                let raw = width
+                    .checked_mul(*height)
+                    .and_then(|n| n.checked_mul(4))
+                    .map(|n| n as u64);
+                bytes > 0
+                    && *width > 0
+                    && *height > 0
+                    && raw.is_some_and(|raw| {
+                        raw <= MAX_FILE && bytes <= raw * 2 + 2 * *height as u64 + PNG_FRAMING
+                    })
             }
             Self::Files(files) => {
                 !files.is_empty()
@@ -463,7 +523,10 @@ fn permit_transfer(core: &Core, id: &str, format: Option<&ClipboardFormat>) -> R
     if format.is_some() {
         permit(core, id, false)?;
     }
-    if !matches!(format, Some(ClipboardFormat::Image { .. })) {
+    if !matches!(
+        format,
+        Some(ClipboardFormat::Image { .. } | ClipboardFormat::Png { .. })
+    ) {
         permit(core, id, true)?;
     }
     Ok(())
@@ -656,17 +719,74 @@ async fn write_wire<W: AsyncWrite + Unpin>(
     noise: &mut snow::TransportState,
     message: &Wire,
 ) -> Result<(), String> {
-    let plain = serde_json::to_vec(message).map_err(|e| e.to_string())?;
-    let mut buffer = vec![0u8; 4 + plain.len() + 16];
-    let len = noise
-        .write_message(&plain, &mut buffer[4..])
-        .map_err(|_| "Cannot encrypt peer message.".to_string())?;
-    if len == 0 || len > MAX_FRAME {
-        return Err("Network message exceeds the frame limit.".into());
+    let mut batch = FrameBatch::default();
+    batch.push(noise, message)?;
+    batch.flush(stream).await
+}
+/// Encrypted frames waiting for one socket write. Every message keeps its own
+/// Noise frame, so the peer reads them exactly as if written one by one.
+#[derive(Default)]
+struct FrameBatch {
+    plain: Vec<u8>,
+    frames: Vec<u8>,
+}
+impl FrameBatch {
+    fn push(&mut self, noise: &mut snow::TransportState, message: &Wire) -> Result<(), String> {
+        self.plain.clear();
+        serde_json::to_writer(&mut self.plain, message).map_err(|e| e.to_string())?;
+        let start = self.frames.len();
+        self.frames.resize(start + 4 + self.plain.len() + 16, 0);
+        let sealed = noise.write_message(&self.plain, &mut self.frames[start + 4..]);
+        let len = match sealed {
+            Ok(len) if len > 0 && len <= MAX_FRAME => Ok(len),
+            Ok(_) => Err("Network message exceeds the frame limit.".to_string()),
+            Err(_) => Err("Cannot encrypt peer message.".to_string()),
+        }
+        .inspect_err(|_| self.frames.truncate(start))?;
+        self.frames[start..start + 4].copy_from_slice(&(len as u32).to_be_bytes());
+        self.frames.truncate(start + 4 + len);
+        Ok(())
     }
-    buffer[..4].copy_from_slice(&(len as u32).to_be_bytes());
-    buffer.truncate(4 + len);
-    write_prefixed(stream, &buffer).await
+    fn len(&self) -> usize {
+        self.frames.len()
+    }
+    async fn flush<W: AsyncWrite + Unpin>(&mut self, writer: &mut W) -> Result<(), String> {
+        if self.frames.is_empty() {
+            return Ok(());
+        }
+        let written = write_prefixed(writer, &self.frames).await;
+        self.frames.clear();
+        written
+    }
+}
+/// Remembers the reply a queued request waits for. Returns whether the
+/// message may be sent.
+fn register_reply(
+    pending: &mut HashMap<String, oneshot::Sender<Result<(), String>>>,
+    message: &Wire,
+    result: Option<oneshot::Sender<Result<(), String>>>,
+) -> bool {
+    let Some(result) = result else {
+        return true;
+    };
+    match message {
+        Wire::Clipboard { request, .. }
+        | Wire::FileStart { request, .. }
+        | Wire::FileEnd { request }
+        | Wire::ControlStart { request }
+        | Wire::FlowStart { request, .. }
+        | Wire::InputConsent { request, .. } => {
+            if pending.len() >= 16 {
+                let _ = result.send(Err("Too many requests pending.".into()));
+                return false;
+            }
+            pending.insert(request.clone(), result);
+        }
+        _ => {
+            let _ = result.send(Ok(()));
+        }
+    }
+    true
 }
 fn tune_socket(stream: &TcpStream) -> Result<(), String> {
     stream.set_nodelay(true).map_err(|e| e.to_string())?;
@@ -677,9 +797,17 @@ fn tune_socket(stream: &TcpStream) -> Result<(), String> {
     Ok(())
 }
 fn decrypt(noise: &mut snow::TransportState, cipher: &[u8]) -> Result<Wire, String> {
-    let mut plain = vec![0u8; cipher.len()];
+    decrypt_with(noise, cipher, &mut Vec::new())
+}
+/// Decrypts into `plain`, a buffer a session reuses for every frame.
+fn decrypt_with(
+    noise: &mut snow::TransportState,
+    cipher: &[u8],
+    plain: &mut Vec<u8>,
+) -> Result<Wire, String> {
+    plain.resize(cipher.len(), 0);
     let len = noise
-        .read_message(cipher, &mut plain)
+        .read_message(cipher, plain)
         .map_err(|_| "Peer message authentication failed.".to_string())?;
     serde_json::from_slice(&plain[..len]).map_err(|_| "Invalid peer message.".to_string())
 }
@@ -823,60 +951,70 @@ async fn exchange_hello(
         return Err("Invalid remote device details.".into());
     }
     let public_key = STANDARD.encode(remote_key);
-    let mut data = core.data.lock().map_err(|_| "Settings lock unavailable.")?;
-    if !paired
-        && !data
+    let address = SocketAddr::new(ip, port).to_string();
+    let remote_fingerprint = fingerprint(remote_key);
+    let core = core.clone();
+    // The checks, the save and the commit stay under one settings lock, on the blocking
+    // pool: the save flushes to disk, which would stall a runtime worker.
+    let peer = tokio::task::spawn_blocking(move || -> Result<Peer, String> {
+        let mut data = core.data.lock().map_err(|_| "Settings lock unavailable.")?;
+        if !paired
+            && !data
+                .peers
+                .iter()
+                .any(|p| p.public_key == public_key && p.peer.id == id)
+        {
+            return Err("Peer trust was revoked during connection.".into());
+        }
+        if id == data.device_id {
+            return Err("Cannot connect a computer to itself.".into());
+        }
+        if let Some(existing) = data.peers.iter().find(|p| p.peer.id == id) {
+            if existing.public_key != public_key {
+                return Err("Peer ID is already associated with a different key.".into());
+            }
+        }
+        if data
             .peers
             .iter()
-            .any(|p| p.public_key == public_key && p.peer.id == id)
-    {
-        return Err("Peer trust was revoked during connection.".into());
-    }
-    if id == data.device_id {
-        return Err("Cannot connect a computer to itself.".into());
-    }
-    if let Some(existing) = data.peers.iter().find(|p| p.peer.id == id) {
-        if existing.public_key != public_key {
-            return Err("Peer ID is already associated with a different key.".into());
+            .any(|p| p.public_key == public_key && p.peer.id != id)
+        {
+            return Err("Peer key is already associated with another device ID.".into());
         }
-    }
-    if data
-        .peers
-        .iter()
-        .any(|p| p.public_key == public_key && p.peer.id != id)
-    {
-        return Err("Peer key is already associated with another device ID.".into());
-    }
-    let permissions = data
-        .peers
-        .iter()
-        .find(|p| p.peer.id == id)
-        .map(|p| p.peer.permissions.clone())
-        .unwrap_or_default();
-    let peer = Peer {
-        flow_clipboard: data
+        let permissions = data
             .peers
             .iter()
             .find(|p| p.peer.id == id)
-            .is_some_and(|p| p.peer.flow_clipboard),
-        id: id.clone(),
-        name,
-        address: SocketAddr::new(ip, port).to_string(),
-        platform,
-        fingerprint: fingerprint(remote_key),
-        connected: true,
-        trusted: true,
-        last_seen: Some(now()),
-        permissions,
-    };
-    let mut updated = data.clone();
-    updated.peers.retain(|p| p.peer.id != id);
-    updated.peers.push(TrustedPeer {
-        peer: peer.clone(),
-        public_key,
-    });
-    crate::storage::save(&core.directory, &updated)?;
-    *data = updated;
+            .map(|p| p.peer.permissions.clone())
+            .unwrap_or_default();
+        let peer = Peer {
+            flow_clipboard: data
+                .peers
+                .iter()
+                .find(|p| p.peer.id == id)
+                .is_some_and(|p| p.peer.flow_clipboard),
+            id: id.clone(),
+            name,
+            address,
+            platform,
+            fingerprint: remote_fingerprint,
+            connected: true,
+            trusted: true,
+            last_seen: Some(now()),
+            permissions,
+        };
+        let mut updated = data.clone();
+        updated.peers.retain(|p| p.peer.id != id);
+        updated.peers.push(TrustedPeer {
+            peer: peer.clone(),
+            public_key,
+        });
+        crate::storage::save(&core.directory, &updated)?;
+        *data = updated;
+        Ok(peer)
+    })
+    .await
+    .map_err(|_| "Peer details could not be saved.".to_string())??;
     Ok((peer, protocol))
 }
 
@@ -1360,10 +1498,18 @@ fn permit(core: &Core, id: &str, files: bool) -> Result<(), String> {
     }
     Ok(())
 }
+/// Where a transfer's bytes wait until it ends.
+enum Staging {
+    Disk {
+        file: Option<tokio::fs::File>,
+        temporary: PathBuf,
+    },
+    /// A compressed clipboard picture is small and used at once, so it skips the disk.
+    Memory(Vec<u8>),
+}
 struct IncomingFile {
     clipboard: Option<ClipboardFormat>,
-    file: Option<tokio::fs::File>,
-    temporary: PathBuf,
+    staging: Staging,
     destination: PathBuf,
     received: u64,
     expected: u64,
@@ -1371,8 +1517,10 @@ struct IncomingFile {
 }
 impl Drop for IncomingFile {
     fn drop(&mut self) {
-        drop(self.file.take());
-        let _ = std::fs::remove_file(&self.temporary);
+        if let Staging::Disk { file, temporary } = &mut self.staging {
+            drop(file.take());
+            let _ = std::fs::remove_file(temporary);
+        }
     }
 }
 
@@ -1404,7 +1552,8 @@ fn finalize_with(
     })
 }
 
-/// Lets a test hold a received file just before it is synced and finalized.
+/// Lets a test hold a received file just before it is synced and finalized,
+/// or shared text just before it is written.
 #[cfg(test)]
 mod test_hold {
     use std::{
@@ -1425,6 +1574,7 @@ mod test_hold {
         gate
     }
 
+    /// Each permit the test adds releases one held write.
     pub async fn wait(file: &Path) {
         let gate = HOLDS
             .lock()
@@ -1433,7 +1583,9 @@ mod test_hold {
             .find(|(directory, _)| file.starts_with(directory))
             .map(|(_, gate)| gate.clone());
         if let Some(gate) = gate {
-            let _ = gate.acquire().await;
+            if let Ok(permit) = gate.acquire().await {
+                permit.forget();
+            }
         }
     }
 }
@@ -1567,26 +1719,9 @@ async fn incoming(
         Wire::InputConsent { request, flow } => consent_requested(core, peer, request, flow),
         Wire::InputKeepalive => incoming_input(core, peer, None, FlowPacket::Keepalive),
         Wire::Clipboard { request, text } => {
-            let result = permit(core, &peer.id, false).and_then(|_| {
-                refuse_while_sharing(core, &peer.id)?;
-                if text.len() <= MAX_CLIPBOARD {
-                    Ok(())
-                } else {
-                    Err("Clipboard text exceeds 24 KiB.".into())
-                }
-            });
-            let result = if result.is_ok() {
-                let digest = ClipboardDigest::Text(hash_bytes(text.as_bytes()));
-                let written = core
-                    .clipboard
-                    .write(crate::clipboard::Content::Text(text))
-                    .await;
-                if written.is_ok() {
-                    core.clipboard_sync.record(&peer.id, vec![digest], true);
-                }
-                written
-            } else {
-                result
+            let result = match accept_clipboard_text(core, &peer.id, &text) {
+                Ok(()) => write_clipboard_text(core, &peer.id, text).await,
+                Err(error) => Err(error),
             };
             Some(Wire::Ack {
                 request,
@@ -1611,23 +1746,31 @@ async fn incoming(
                     return Err("File exceeds 128 MiB or too many transfers are active.".into());
                 }
                 let directory = receive_folder(core)?;
-                tokio::fs::create_dir_all(&directory)
-                    .await
-                    .map_err(|e| format!("Cannot create receive folder: {e}"))?;
-                let temporary = directory.join(format!(".{}.part", Uuid::new_v4()));
                 let destination = directory.join(format!("{}-{name}", Uuid::new_v4()));
-                let file = tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&temporary)
-                    .await
-                    .map_err(|e| format!("Cannot create received file: {e}"))?;
+                let staging = if matches!(clipboard, Some(ClipboardFormat::Png { .. })) {
+                    // Grows with the data that actually arrives.
+                    Staging::Memory(Vec::with_capacity(bytes.min(1 << 20) as usize))
+                } else {
+                    tokio::fs::create_dir_all(&directory)
+                        .await
+                        .map_err(|e| format!("Cannot create receive folder: {e}"))?;
+                    let temporary = directory.join(format!(".{}.part", Uuid::new_v4()));
+                    let file = tokio::fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&temporary)
+                        .await
+                        .map_err(|e| format!("Cannot create received file: {e}"))?;
+                    Staging::Disk {
+                        file: Some(file),
+                        temporary,
+                    }
+                };
                 files.insert(
                     request.clone(),
                     IncomingFile {
                         clipboard,
-                        file: Some(file),
-                        temporary,
+                        staging,
                         destination,
                         received: 0,
                         expected: bytes,
@@ -1659,12 +1802,15 @@ async fn incoming(
                 if bytes.len() > CHUNK || file.received + bytes.len() as u64 > file.expected {
                     return Err("File exceeds the declared size.".into());
                 }
-                file.file
-                    .as_mut()
-                    .ok_or("Received file is closed.")?
-                    .write_all(&bytes)
-                    .await
-                    .map_err(|e| format!("Cannot write received file: {e}"))?;
+                match &mut file.staging {
+                    Staging::Disk { file: handle, .. } => handle
+                        .as_mut()
+                        .ok_or("Received file is closed.")?
+                        .write_all(&bytes)
+                        .await
+                        .map_err(|e| format!("Cannot write received file: {e}"))?,
+                    Staging::Memory(buffer) => buffer.extend_from_slice(&bytes),
+                }
                 file.received += bytes.len() as u64;
                 file.last_activity = Instant::now();
                 Ok(())
@@ -1688,16 +1834,31 @@ async fn incoming(
                 if file.expected != file.received {
                     return Err("Received file length did not match the declared size.".into());
                 }
-                let mut handle = file.file.take().ok_or("Received file is closed.")?;
                 #[cfg(test)]
-                test_hold::wait(&file.temporary).await;
-                handle.flush().await.map_err(|e| e.to_string())?;
-                handle.sync_all().await.map_err(|e| e.to_string())?;
-                drop(handle);
+                test_hold::wait(&file.destination).await;
+                let temporary = match &mut file.staging {
+                    Staging::Memory(png) => {
+                        let format = file.clipboard.as_ref().ok_or("Received file is closed.")?;
+                        return finish_picture(core, &peer.id, std::mem::take(png), format).await;
+                    }
+                    Staging::Disk {
+                        file: handle,
+                        temporary,
+                    } => {
+                        let mut handle = handle.take().ok_or("Received file is closed.")?;
+                        handle.flush().await.map_err(|e| e.to_string())?;
+                        // A clipboard copy is read back at once and then deleted,
+                        // so only a kept file needs to reach the disk first.
+                        if file.clipboard.is_none() {
+                            handle.sync_all().await.map_err(|e| e.to_string())?;
+                        }
+                        temporary.clone()
+                    }
+                };
                 if let Some(format) = &file.clipboard {
-                    return finish_clipboard(core, &peer.id, &file.temporary, format).await;
+                    return finish_clipboard(core, &peer.id, &temporary, format).await;
                 }
-                let (temporary, destination) = (file.temporary.clone(), file.destination.clone());
+                let destination = file.destination.clone();
                 tokio::task::spawn_blocking(move || {
                     finalize_with(
                         |from, to| std::fs::hard_link(from, to),
@@ -1720,6 +1881,32 @@ async fn incoming(
         Wire::Ping => None,
         _ => None,
     }
+}
+
+/// Checks text the peer shares before it is written.
+fn accept_clipboard_text(core: &Core, id: &str, text: &str) -> Result<(), String> {
+    permit(core, id, false)?;
+    refuse_while_sharing(core, id)?;
+    if text.len() <= MAX_CLIPBOARD {
+        Ok(())
+    } else {
+        Err("Clipboard text exceeds 24 KiB.".into())
+    }
+}
+/// Writes text the peer shared. The permission is checked again because the
+/// write can finish after the user turned sharing off or the peer left.
+async fn write_clipboard_text(core: &Core, id: &str, text: String) -> Result<(), String> {
+    #[cfg(test)]
+    if let Ok(folder) = receive_folder(core) {
+        test_hold::wait(&folder).await;
+    }
+    permit(core, id, false)?;
+    let digest = ClipboardDigest::Text(hash_bytes(text.as_bytes()));
+    core.clipboard
+        .write(crate::clipboard::Content::Text(text))
+        .await?;
+    core.clipboard_sync.record(id, vec![digest], true, None);
+    Ok(())
 }
 
 fn incoming_input(
@@ -1807,6 +1994,14 @@ fn consent_requested(core: &Core, peer: &Peer, request: String, flow: bool) -> O
 pub fn answer_consent(core: &Core, peer: &str, request: String, error: Option<String>) {
     try_send(core, peer, Wire::Ack { request, error });
 }
+/// Work a session finishes off its loop. Clipboard work runs one at a time,
+/// so an older copy can never land after a newer one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Commit {
+    File,
+    Clipboard,
+    ClipboardText,
+}
 fn is_current_session(core: &Core, id: &str, generation: Uuid) -> bool {
     core.sessions
         .lock()
@@ -1828,7 +2023,9 @@ async fn run_session(
     // Let closing the last owning session also close its outgoing channel.
     drop(session);
     let probing = protocol >= crate::link::PROBING;
-    let (mut reader, mut writer) = stream.into_split();
+    let (reader, mut writer) = stream.into_split();
+    // One receive call can then deliver a burst of small input frames.
+    let mut reader = tokio::io::BufReader::with_capacity(64 * 1024, reader);
     let (frames_tx, mut frames) = mpsc::channel(8);
     let reader_task = tokio::spawn(async move {
         loop {
@@ -1841,11 +2038,15 @@ async fn run_session(
     });
     let mut pending: HashMap<String, oneshot::Sender<Result<(), String>>> = HashMap::new();
     let mut files: HashMap<String, IncomingFile> = HashMap::new();
-    // Finishing a received file syncs it to disk, and a clipboard transfer may
-    // also encode a large bitmap. Both run here so the loop keeps serving
-    // input and probes. Each task returns whether it was a clipboard transfer.
+    // Finishing a received file syncs it to disk, a clipboard transfer may
+    // also encode a large bitmap, and another app may hold the clipboard.
+    // These run here so the loop keeps serving input and probes.
     let mut commits = tokio::task::JoinSet::new();
     let mut clipboard_commits = 0usize;
+    // Text writes count as clipboard work but not as file transfers.
+    let mut text_commits = 0usize;
+    let mut plain = Vec::new();
+    let mut batch = FrameBatch::default();
     // Transfers this side already refused. Their remaining chunks get no reply.
     let mut refused_chunks: VecDeque<String> = VecDeque::new();
     let mut heartbeat = tokio::time::interval(if probing {
@@ -1884,17 +2085,20 @@ async fn run_session(
             },
             Some(reply) = commits.join_next(), if !commits.is_empty() => {
                 match reply {
-                    Ok((was_clipboard, Some(ack))) => {
-                        if was_clipboard { clipboard_commits -= 1; }
+                    Ok((kind, Some(ack))) => {
+                        if kind != Commit::File { clipboard_commits -= 1; }
+                        if kind == Commit::ClipboardText { text_commits -= 1; }
                         if write_wire(&mut writer, &mut noise, &ack).await.is_err() { break; }
                     }
                     _ => break,
                 }
             }
             next = frames.recv() => {
-                if !is_current_session(&core, &peer.id, generation) { break; }
+                // A replaced session must not handle one more frame. The select
+                // is unbiased, so a frame can win over a ready cancellation.
+                if *cancel.borrow() { break; }
                 let Some(Ok(frame)) = next else { break; };
-                let Ok(wire) = decrypt(&mut noise, &frame) else { break; }; last_message = Instant::now();
+                let Ok(wire) = decrypt_with(&mut noise, &frame, &mut plain) else { break; }; last_message = Instant::now();
                 match wire {
                     Wire::Ack { request, error } => {
                         if let Some(sender) = pending.remove(&request) {
@@ -1923,10 +2127,11 @@ async fn run_session(
                             let is_clipboard = file.clipboard.is_some();
                             if !is_clipboard || clipboard_commits == 0 {
                                 clipboard_commits += usize::from(is_clipboard);
+                                let kind = if is_clipboard { Commit::Clipboard } else { Commit::File };
                                 let (core, peer) = (core.clone(), peer.clone());
                                 commits.spawn(async move {
                                     let mut staged = HashMap::from([(request.clone(), file)]);
-                                    (is_clipboard, incoming(&core, &peer, Wire::FileEnd { request }, &mut staged).await)
+                                    (kind, incoming(&core, &peer, Wire::FileEnd { request }, &mut staged).await)
                                 });
                             } else {
                                 core.transfer_status(&request, "failed");
@@ -1935,9 +2140,33 @@ async fn run_session(
                             }
                         }
                     }
-                    Wire::FileStart { request, .. } if files.len() + commits.len() >= 2 => {
+                    Wire::FileStart { request, .. } if files.len() + commits.len() - text_commits >= 2 => {
                         let reply = Wire::Ack { request, error: Some("File exceeds 128 MiB or too many transfers are active.".into()) };
                         if write_wire(&mut writer, &mut noise, &reply).await.is_err() { break; }
+                    }
+                    Wire::Clipboard { request, text } => {
+                        // Another app may hold the clipboard for a while. Keep
+                        // injecting input while the text is written. Trade-off: a
+                        // paste that arrives within that wait (up to about 100 ms)
+                        // can still paste the previous text.
+                        let accepted = accept_clipboard_text(&core, &peer.id, &text).and_then(|()| {
+                            if clipboard_commits == 0 { Ok(()) } else { Err("Another clipboard transfer is finishing.".to_string()) }
+                        });
+                        match accepted {
+                            Ok(()) => {
+                                clipboard_commits += 1;
+                                text_commits += 1;
+                                let (core, id) = (core.clone(), peer.id.clone());
+                                commits.spawn(async move {
+                                    let error = write_clipboard_text(&core, &id, text).await.err();
+                                    (Commit::ClipboardText, Some(Wire::Ack { request, error }))
+                                });
+                            }
+                            Err(error) => {
+                                let reply = Wire::Ack { request, error: Some(error) };
+                                if write_wire(&mut writer, &mut noise, &reply).await.is_err() { break; }
+                            }
+                        }
                     }
                     Wire::FileChunk { request, .. } if refused_chunks.contains(&request) => {}
                     Wire::FileChunk { request, data } => {
@@ -1953,13 +2182,23 @@ async fn run_session(
                 }
             },
             next = outgoing.recv() => {
-                if !is_current_session(&core, &peer.id, generation) { break; }
+                if *cancel.borrow() { break; }
                 let Some(message) = next else { break; };
-                if let Some(result) = message.result { match &message.message {
-                    Wire::Clipboard { request, .. } | Wire::FileStart { request, .. } | Wire::FileEnd { request } | Wire::ControlStart { request } | Wire::FlowStart { request, .. } | Wire::InputConsent { request, .. } => { if pending.len() >= 16 { let _ = result.send(Err("Too many requests pending.".into())); continue; } pending.insert(request.clone(), result); },
-                    _ => { let _ = result.send(Ok(())); }
-                } }
-                if write_wire(&mut writer, &mut noise, &message.message).await.is_err() { break; }
+                // Messages that are already queued, such as a key after the
+                // motion before it, go out in one write. The cap keeps one
+                // burst from delaying the next input.
+                let (mut queued, mut count, mut sealed) = (Some(message), 0, Ok(()));
+                while let Some(Outgoing { message, result }) = queued.take() {
+                    if register_reply(&mut pending, &message, result) {
+                        sealed = batch.push(&mut noise, &message);
+                        if sealed.is_err() { break; }
+                        count += 1;
+                    }
+                    if count < 16 && batch.len() < 16 * 1024 {
+                        queued = outgoing.try_recv().ok();
+                    }
+                }
+                if sealed.is_err() || batch.flush(&mut writer).await.is_err() { break; }
             }
         }
     }
@@ -2072,12 +2311,22 @@ async fn send_clipboard_content(
     permit(&core, id, false)?;
     let session = session(&core, id)?;
     use crate::clipboard::Content;
+    // Reading a picture decodes and hashes the whole bitmap. Skip that while
+    // the clipboard has not changed since it held the picture both share.
+    if only_if_changed
+        && core
+            .clipboard
+            .sequence()
+            .is_some_and(|sequence| core.clipboard_sync.unchanged(id, sequence))
+    {
+        return Ok(false);
+    }
     let rich = session.protocol >= crate::link::RICH_CLIPBOARD;
-    let content = core
+    let (content, sequence) = core
         .clipboard
-        .read(rich, MAX_CLIPBOARD)
-        .await?
-        .ok_or("Clipboard has no supported content.")?;
+        .read_with_sequence(rich, MAX_CLIPBOARD)
+        .await?;
+    let content = content.ok_or("Clipboard has no supported content.")?;
     let text = match content {
         Content::Text(text) => text,
         content => {
@@ -2135,11 +2384,27 @@ async fn send_clipboard_content(
                         height,
                         rgba,
                     } => {
-                        let bytes = rgba.len() as u64;
+                        let raw = ClipboardFormat::Image { width, height };
+                        raw.validate(rgba.len() as u64)?;
                         let (rgba, digest) = image_digest(width, height, rgba).await?;
+                        if only_if_changed && core.clipboard_sync.is_synced(id, &digest) {
+                            return Ok(false);
+                        }
+                        // Older peers only understand raw RGBA.
+                        let (format, payload) = if session.protocol >= crate::link::PNG_CLIPBOARD {
+                            let png = tokio::task::spawn_blocking(move || {
+                                crate::clipboard::encode_png(width, height, &rgba)
+                            })
+                            .await
+                            .map_err(|_| "Clipboard task failed.")??;
+                            (ClipboardFormat::Png { width, height }, png)
+                        } else {
+                            (raw, rgba)
+                        };
+                        let bytes = payload.len() as u64;
                         (
-                            ClipboardFormat::Image { width, height },
-                            Box::new(std::io::Cursor::new(rgba)),
+                            format,
+                            Box::new(std::io::Cursor::new(payload)),
                             bytes,
                             digest,
                         )
@@ -2160,7 +2425,8 @@ async fn send_clipboard_content(
                 Some(format),
             )
             .await?;
-            core.clipboard_sync.record(id, vec![digest], false);
+            core.clipboard_sync
+                .record(id, vec![digest.clone()], false, Some((&digest, sequence)));
             return Ok(true);
         }
     };
@@ -2185,7 +2451,7 @@ async fn send_clipboard_content(
     }
     permit(&core, id, false)?;
     request(&session, wire).await?;
-    core.clipboard_sync.record(id, vec![digest], false);
+    core.clipboard_sync.record(id, vec![digest], false, None);
     Ok(true)
 }
 pub async fn set_control(core: Arc<Core>, id: &str, enabled: bool) -> Result<(), String> {
@@ -2496,7 +2762,43 @@ async fn finish_clipboard(
             record_received(core, id, files_digest(&paths).await).await;
             Ok(())
         }
+        ClipboardFormat::Png { .. } => {
+            let png = tokio::fs::read(staged)
+                .await
+                .map_err(|_| "Cannot read received image.")?;
+            finish_picture(core, id, png, format).await
+        }
     }
+}
+
+/// Puts a received PNG on the clipboard as the picture the peer declared.
+async fn finish_picture(
+    core: &Core,
+    id: &str,
+    png: Vec<u8>,
+    format: &ClipboardFormat,
+) -> Result<(), String> {
+    let ClipboardFormat::Png { width, height } = *format else {
+        return Err("Invalid clipboard dimensions, file list or size (maximum 128 MiB).".into());
+    };
+    format.validate(png.len() as u64)?;
+    let rgba =
+        tokio::task::spawn_blocking(move || crate::clipboard::decode_png(&png, width, height))
+            .await
+            .map_err(|_| "Clipboard task failed.")??;
+    let decoded = ClipboardFormat::Image { width, height };
+    decoded.validate(rgba.len() as u64)?;
+    let (rgba, digest) = image_digest(width, height, rgba).await?;
+    permit_transfer(core, id, Some(format))?;
+    core.clipboard
+        .write(crate::clipboard::Content::Image {
+            width,
+            height,
+            rgba,
+        })
+        .await?;
+    record_received(core, id, Some(digest)).await;
+    Ok(())
 }
 
 /// Records what both computers hold after a copy arrived from `id`. The
@@ -2504,14 +2806,21 @@ async fn finish_clipboard(
 /// back counts as already shared too. That keeps Flow from echoing it.
 async fn record_received(core: &Core, id: &str, received: Option<ClipboardDigest>) {
     let mut synced: Vec<ClipboardDigest> = received.into_iter().collect();
-    if let Ok(Some(content)) = core.clipboard.read(true, MAX_CLIPBOARD).await {
+    let mut current = None;
+    if let Ok((Some(content), sequence)) =
+        core.clipboard.read_with_sequence(true, MAX_CLIPBOARD).await
+    {
         if let Some(digest) = content_digest(content).await {
             if !synced.contains(&digest) {
-                synced.push(digest);
+                synced.push(digest.clone());
             }
+            current = Some((digest, sequence));
         }
     }
-    core.clipboard_sync.record(id, synced, true);
+    let current = current
+        .as_ref()
+        .map(|(digest, sequence)| (digest, *sequence));
+    core.clipboard_sync.record(id, synced, true, current);
 }
 
 pub async fn send_file(core: Arc<Core>, id: &str, path: &Path) -> Result<Transfer, String> {
@@ -2765,6 +3074,13 @@ mod tests {
         assert!(decode_invitation(&code, 1_700_000_300 - 420).is_ok());
         // Tolerance never extends how long a code stays usable here.
         assert!(decode_invitation(&code, 1_700_000_300).is_err());
+    }
+
+    fn staged_path(file: &IncomingFile) -> PathBuf {
+        match &file.staging {
+            Staging::Disk { temporary, .. } => temporary.clone(),
+            Staging::Memory(_) => panic!("expected a transfer staged on disk"),
+        }
     }
 
     fn receiving_fixture() -> (tempfile::TempDir, Arc<Core>, Peer) {
@@ -3064,7 +3380,7 @@ mod tests {
         )
         .await;
         assert!(matches!(reply, Some(Wire::Ack { error: None, .. })));
-        let path = files[&id].temporary.clone();
+        let path = staged_path(&files[&id]);
         assert!(path.exists());
         incoming(
             &core,
@@ -3092,7 +3408,7 @@ mod tests {
             &mut files,
         )
         .await;
-        let path = files[&id].temporary.clone();
+        let path = staged_path(&files[&id]);
         core.data.lock().unwrap().settings.file_sharing_enabled = false;
         let reply = incoming(
             &core,
@@ -3121,7 +3437,7 @@ mod tests {
             &mut files,
         )
         .await;
-        let path = files[&id].temporary.clone();
+        let path = staged_path(&files[&id]);
         expire_incoming(&core, &mut files, Instant::now() + TRANSFER_IDLE_TIMEOUT);
         assert!(files.is_empty());
         assert!(!path.exists());
@@ -3571,6 +3887,37 @@ mod tests {
                 _ => panic!("expected the transfer result"),
             }
         }
+        /// Accepts one transfer from the session and returns its format and bytes.
+        async fn accept(&mut self) -> (Option<ClipboardFormat>, Vec<u8>) {
+            let Some(Wire::FileStart {
+                request, clipboard, ..
+            }) = self.next().await
+            else {
+                panic!("expected a transfer");
+            };
+            self.send(Wire::Ack {
+                request,
+                error: None,
+            })
+            .await;
+            let mut payload = Vec::new();
+            loop {
+                match self.next().await {
+                    Some(Wire::FileChunk { data, .. }) => {
+                        payload.extend(STANDARD.decode(data).unwrap());
+                    }
+                    Some(Wire::FileEnd { request }) => {
+                        self.send(Wire::Ack {
+                            request,
+                            error: None,
+                        })
+                        .await;
+                        return (clipboard, payload);
+                    }
+                    _ => panic!("unexpected message during the transfer"),
+                }
+            }
+        }
     }
 
     fn noise_transport_pair() -> (snow::TransportState, snow::TransportState) {
@@ -3711,6 +4058,318 @@ mod tests {
         assert!(matches!(
             send_clipboard_content(core.clone(), &peer.id, true).await,
             Ok(false)
+        ));
+        remote.sync().await;
+    }
+
+    /// Counts the writes that reach the socket.
+    #[derive(Default)]
+    struct CountingWriter {
+        bytes: Vec<u8>,
+        writes: usize,
+    }
+    impl AsyncWrite for CountingWriter {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            self.writes += 1;
+            self.bytes.extend_from_slice(buf);
+            std::task::Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_messages_share_one_write_but_keep_their_own_frames() {
+        let (mut local, mut remote) = noise_transport_pair();
+        let mut batch = FrameBatch::default();
+        let token = Uuid::new_v4();
+        let releases = (0..8).map(|n| Wire::Flow {
+            session: token,
+            packet: FlowPacket::Input {
+                event: InputEvent::Key {
+                    key: format!("Key{}", (b'A' + n) as char),
+                    down: false,
+                },
+            },
+        });
+        for message in releases.chain([Wire::ProbeReply { id: 9 }]) {
+            batch.push(&mut local, &message).unwrap();
+        }
+        let mut socket = CountingWriter::default();
+        batch.flush(&mut socket).await.unwrap();
+        assert_eq!(socket.writes, 1);
+        assert_eq!(batch.len(), 0);
+        let mut reader = &socket.bytes[..];
+        for n in 0..8u8 {
+            let frame = read_frame(&mut reader).await.unwrap();
+            assert!(matches!(
+                decrypt(&mut remote, &frame).unwrap(),
+                Wire::Flow { session, packet: FlowPacket::Input { event: InputEvent::Key { key, down: false } } }
+                    if session == token && key == format!("Key{}", (b'A' + n) as char)
+            ));
+        }
+        let frame = read_frame(&mut reader).await.unwrap();
+        assert!(matches!(
+            decrypt(&mut remote, &frame).unwrap(),
+            Wire::ProbeReply { id: 9 }
+        ));
+        assert!(reader.is_empty());
+        // A message too large for one frame is refused and leaves nothing behind.
+        let huge = Wire::Clipboard {
+            request: "huge".into(),
+            text: "x".repeat(MAX_FRAME),
+        };
+        assert!(batch.push(&mut local, &huge).is_err());
+        assert_eq!(batch.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_queued_messages_arrives_in_order() {
+        let (_directory, core, peer) = receiving_fixture();
+        let mut remote = connected_session(&core, &peer, crate::link::PROTOCOL).await;
+        let link = session(&core, &peer.id).unwrap();
+        let sender = tokio::spawn(async move {
+            for id in 0..100 {
+                let message = Wire::ProbeReply { id };
+                link.tx
+                    .send(Outgoing {
+                        message,
+                        result: None,
+                    })
+                    .await
+                    .unwrap();
+            }
+        });
+        for id in 0..100 {
+            assert!(matches!(remote.next().await, Some(Wire::ProbeReply { id: got }) if got == id));
+        }
+        sender.await.unwrap();
+        remote.sync().await;
+    }
+
+    #[tokio::test]
+    async fn pictures_go_as_png_only_to_peers_that_read_it() {
+        use crate::clipboard::Content;
+        let (width, height) = (640, 360);
+        let rgba = crate::clipboard::screenshot(width, height);
+        for protocol in [crate::link::PNG_CLIPBOARD, crate::link::RICH_CLIPBOARD] {
+            let (_directory, core, peer) = receiving_fixture();
+            allow_clipboard(&core);
+            let mut remote = connected_session(&core, &peer, protocol).await;
+            core.clipboard
+                .write(Content::Image {
+                    width,
+                    height,
+                    rgba: rgba.clone(),
+                })
+                .await
+                .unwrap();
+            let (sender, id) = (core.clone(), peer.id.clone());
+            let send = tokio::spawn(async move { send_clipboard_content(sender, &id, true).await });
+            let (format, payload) = remote.accept().await;
+            match format {
+                Some(ClipboardFormat::Png {
+                    width: w,
+                    height: h,
+                }) if protocol >= crate::link::PNG_CLIPBOARD => {
+                    assert_eq!((w, h), (width, height));
+                    assert!(payload.len() * 6 < rgba.len(), "{} bytes", payload.len());
+                    assert_eq!(crate::clipboard::decode_png(&payload, w, h).unwrap(), rgba);
+                }
+                // A released 0.1.13 peer gets exactly today's raw format.
+                Some(ClipboardFormat::Image {
+                    width: w,
+                    height: h,
+                }) if protocol < crate::link::PNG_CLIPBOARD => {
+                    assert_eq!((w, h), (width, height));
+                    assert!(payload == rgba);
+                }
+                _ => panic!("unexpected picture format for protocol {protocol}"),
+            }
+            assert_eq!(send.await.unwrap(), Ok(true));
+            // The peer holds this picture and the clipboard has not changed,
+            // so the next switch does not even read it.
+            let reads = core.clipboard.reads();
+            assert_eq!(
+                send_clipboard_content(core.clone(), &peer.id, true).await,
+                Ok(false)
+            );
+            assert_eq!(core.clipboard.reads(), reads);
+            remote.sync().await;
+        }
+        assert_eq!(
+            serde_json::to_value(ClipboardFormat::Image {
+                width: 2,
+                height: 3
+            })
+            .unwrap(),
+            serde_json::json!({ "Image": { "width": 2, "height": 3 } })
+        );
+    }
+
+    #[tokio::test]
+    async fn received_pngs_are_checked_and_need_only_clipboard_permission() {
+        use crate::clipboard::Content;
+        let (_directory, core, peer) = receiving_fixture();
+        allow_clipboard(&core);
+        core.data.lock().unwrap().peers[0].peer.permissions.files = false;
+        let mut remote = connected_session(&core, &peer, crate::link::PROTOCOL).await;
+        let (width, height) = (64, 48);
+        let rgba = crate::clipboard::screenshot(width, height);
+        let png = crate::clipboard::encode_png(width, height, &rgba).unwrap();
+        let picture = |width, height| Some(ClipboardFormat::Png { width, height });
+        // The header must match the declared size, and the data must decode.
+        assert!(remote
+            .push(picture(100, 100), "Clipboard", &png)
+            .await
+            .is_some());
+        assert!(remote
+            .push(picture(width, height), "Clipboard", b"not a picture")
+            .await
+            .is_some());
+        // A picture that would decode past 128 MiB is refused up front.
+        assert!(remote
+            .push(picture(1 << 16, 1 << 16), "Clipboard", &png)
+            .await
+            .is_some());
+        assert!(core
+            .clipboard
+            .read(true, usize::MAX)
+            .await
+            .unwrap()
+            .is_none());
+
+        assert_eq!(
+            remote.push(picture(width, height), "Clipboard", &png).await,
+            None
+        );
+        assert!(matches!(
+            core.clipboard.read(true, usize::MAX).await.unwrap(),
+            Some(Content::Image { width: w, height: h, rgba: received })
+                if (w, h) == (width, height) && received == rgba
+        ));
+        // Pictures stay in memory: nothing was written to the receive folder.
+        let staged = std::fs::read_dir(receive_folder(&core).unwrap())
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        assert_eq!(staged, 0);
+        // Flow does not echo the copy, and skips reading the clipboard.
+        let reads = core.clipboard.reads();
+        assert_eq!(
+            send_clipboard_content(core.clone(), &peer.id, true).await,
+            Ok(false)
+        );
+        assert_eq!(core.clipboard.reads(), reads);
+        remote.sync().await;
+    }
+
+    #[tokio::test]
+    async fn text_and_files_are_read_on_every_switch() {
+        use crate::clipboard::Content;
+        let (directory, core, peer) = receiving_fixture();
+        allow_clipboard(&core);
+        let mut remote = connected_session(&core, &peer, crate::link::PROTOCOL).await;
+        core.clipboard
+            .write(Content::Text("notes".into()))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let (sender, id) = (core.clone(), peer.id.clone());
+            let send = tokio::spawn(async move { send_clipboard_content(sender, &id, true).await });
+            let Some(Wire::Clipboard { request, .. }) = remote.next().await else {
+                panic!("expected the clipboard text");
+            };
+            remote
+                .send(Wire::Ack {
+                    request,
+                    error: None,
+                })
+                .await;
+            assert_eq!(send.await.unwrap(), Ok(true));
+        }
+        // A copied file edited in place is sent again, although the
+        // clipboard itself did not change.
+        let path = directory.path().join("draft.txt");
+        std::fs::write(&path, b"one").unwrap();
+        core.clipboard
+            .write(Content::Files(vec![path.clone()]))
+            .await
+            .unwrap();
+        for contents in [&b"one"[..], b"edited"] {
+            std::fs::write(&path, contents).unwrap();
+            let (sender, id) = (core.clone(), peer.id.clone());
+            let send = tokio::spawn(async move { send_clipboard_content(sender, &id, true).await });
+            let (format, payload) = remote.accept().await;
+            assert!(matches!(format, Some(ClipboardFormat::Files(_))));
+            assert_eq!(payload, contents);
+            assert_eq!(send.await.unwrap(), Ok(true));
+        }
+        remote.sync().await;
+    }
+
+    #[tokio::test]
+    async fn shared_text_is_written_off_the_session_loop() {
+        use crate::clipboard::Content;
+        let (_directory, core, peer) = receiving_fixture();
+        allow_clipboard(&core);
+        let mut remote = connected_session(&core, &peer, crate::link::PROTOCOL).await;
+        let gate = test_hold::hold(&receive_folder(&core).unwrap());
+        let text = |request: &str| Wire::Clipboard {
+            request: request.into(),
+            text: request.into(),
+        };
+        remote.send(text("first")).await;
+        // Another app holds the clipboard, yet the session keeps answering.
+        remote.sync().await;
+        // One clipboard write at a time, so an older copy cannot land later.
+        remote.send(text("second")).await;
+        assert!(matches!(
+            remote.next().await,
+            Some(Wire::Ack { request, error: Some(error) })
+                if request == "second" && error == "Another clipboard transfer is finishing."
+        ));
+        // Flow does not share this computer's clipboard over the arriving copy.
+        assert!(!share_clipboard_on_switch(core.clone(), peer.id.clone()));
+        gate.add_permits(1);
+        assert!(matches!(
+            remote.next().await,
+            Some(Wire::Ack { request, error: None }) if request == "first"
+        ));
+        assert!(matches!(
+            core.clipboard.read(true, usize::MAX).await.unwrap(),
+            Some(Content::Text(text)) if text == "first"
+        ));
+        assert_eq!(
+            send_clipboard_content(core.clone(), &peer.id, true).await,
+            Ok(false)
+        );
+
+        // Permission is checked again just before the write.
+        remote.send(text("third")).await;
+        remote.sync().await;
+        core.data.lock().unwrap().settings.clipboard_enabled = false;
+        gate.add_permits(1);
+        assert!(matches!(
+            remote.next().await,
+            Some(Wire::Ack { request, error: Some(_) }) if request == "third"
+        ));
+        assert!(matches!(
+            core.clipboard.read(true, usize::MAX).await.unwrap(),
+            Some(Content::Text(text)) if text == "first"
         ));
         remote.sync().await;
     }
@@ -4114,6 +4773,24 @@ mod tests {
             .iter()
             .all(|folder| folder.join("file.txt").exists()));
         assert!(keep.iter().all(|file| file.exists()));
+    }
+
+    #[test]
+    fn a_png_cannot_be_much_larger_than_the_picture_it_declares() {
+        let png = |width, height, bytes| ClipboardFormat::Png { width, height }.validate(bytes);
+        assert!(
+            png(1, 1, 100 << 20).is_err(),
+            "1x1 picture declaring 100 MiB"
+        );
+        assert!(png(1, 1, 64).is_ok());
+        // Noise that did not compress, even at 16 bits per channel, still fits.
+        let (width, height) = (3840, 2160);
+        let raw = (width * height * 4) as u64;
+        assert!(png(width, height, raw * 2 + 2 * height as u64 + 4096).is_ok());
+        assert!(png(width, height, raw * 3).is_err());
+        let rgba = crate::clipboard::screenshot(640, 480);
+        let encoded = crate::clipboard::encode_png(640, 480, &rgba).unwrap();
+        assert!(png(640, 480, encoded.len() as u64).is_ok());
     }
 
     #[tokio::test]

@@ -37,7 +37,7 @@ No software can reserve a software ID across unrelated Logitech applications. Cl
 
 ## Battery level (read-only)
 
-The device details dialog offers "Read battery" for Logitech devices. The Tauri command `get_battery_status({deviceId})` runs only on that explicit click, never during enumeration or startup, and never writes a setting. It uses the same collection/transport checks, receiver exclusion, root ping, root `getFeature` lookup, reply matching, timeouts and global gate as the Fn controls.
+The device details dialog offers "Read battery" for Logitech devices, and the Devices page offers "Read batteries", which reads each eligible device in turn, one at a time. The Tauri command `get_battery_status({deviceId})` runs only on such an explicit click, never during enumeration or startup, and never writes a setting. The last successful battery and Fn readings are kept in memory with the time they were taken (`get_device_readings`) and shown with that time; they are dropped when the device disappears from the inventory, and the Fn reading also after a failed or unconfirmed Fn change. Requests open the HID collection path remembered from the last inventory, check the opened device again and fall back to a fresh enumeration if it does not match. It uses the same collection/transport checks, receiver exclusion, root ping, root `getFeature` lookup, reply matching, timeouts and global gate as the Fn controls.
 
 ```ts
 type BatteryStatus = {

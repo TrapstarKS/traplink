@@ -1,4 +1,12 @@
 pub const MODIFIER_IDS: [u32; 8] = [0x2A, 0x36, 0x1D, 0x11D, 0x38, 0x138, 0x15B, 0x15C];
+const CAPS_LOCK: u32 = 0x3A;
+
+/// Whether the auto-repeat of a key held on the other computer is sent
+/// there. Injected keys do not repeat by themselves. Modifiers and Caps Lock
+/// gain nothing from a repeat, so theirs are still dropped.
+fn forwards_repeat(id: u32) -> bool {
+    id != CAPS_LOCK && !MODIFIER_IDS.contains(&id)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Route {
@@ -158,7 +166,11 @@ impl<S: Slots> Tracker<S> {
         match (forwarding, down) {
             (true, true) => {
                 if self.remote.has(id) {
-                    return Route::Drop;
+                    return if S::REPEATS && forwards_repeat(id) {
+                        Route::Forward
+                    } else {
+                        Route::Drop
+                    };
                 }
                 if self.local.has(id) {
                     if S::REPEATS {
@@ -286,9 +298,44 @@ mod tests {
         keys.begin();
         assert_eq!(keys.route(A, false, true), Route::Drop);
         assert_eq!(keys.route(A, true, true), Route::Forward);
-        assert_eq!(keys.route(A, true, true), Route::Drop, "repeat");
+        assert_eq!(keys.route(A, true, true), Route::Forward, "repeat");
         assert_eq!(keys.route(A, false, true), Route::Forward);
         assert_eq!(keys.route(A, false, true), Route::Drop);
+    }
+
+    #[test]
+    fn held_keys_repeat_on_the_remote_but_modifiers_and_caps_lock_do_not() {
+        let mut keys = KeyTracker::default();
+        keys.begin();
+        for id in [A, 0x14B, 0x0E] {
+            assert_eq!(keys.route(id, true, true), Route::Forward);
+            for _ in 0..3 {
+                assert_eq!(keys.route(id, true, true), Route::Forward, "{id:#x}");
+            }
+            assert!(keys.forwarded_down(id));
+        }
+        for id in MODIFIER_IDS.into_iter().chain([CAPS_LOCK]) {
+            assert_eq!(keys.route(id, true, true), Route::Forward);
+            assert_eq!(keys.route(id, true, true), Route::Drop, "{id:#x}");
+        }
+        assert_eq!(keys.route(A, false, true), Route::Forward);
+        assert_eq!(keys.route(A, false, true), Route::Drop, "released once");
+        let held: Vec<u32> = keys.finish().iter().collect();
+        assert!(!held.contains(&A) && held.contains(&0x0E) && held.contains(&CAPS_LOCK));
+        assert_eq!(
+            keys.route(0x0E, true, false),
+            Route::Local,
+            "home after return"
+        );
+
+        let mut buttons = ButtonTracker::default();
+        buttons.begin();
+        assert_eq!(buttons.route(0, true, true), Route::Forward);
+        assert_eq!(
+            buttons.route(0, true, true),
+            Route::Drop,
+            "buttons never repeat"
+        );
     }
 
     #[test]

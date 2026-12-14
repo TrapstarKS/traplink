@@ -1,7 +1,10 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { toast } from "sonner";
 import { messageFrom, nativeAvailable, nativeCommand, noCapabilities, type Capabilities, type DesktopSnapshot } from "./bridge";
+import { appVisibility } from "./app-visibility";
+import { shareEqual } from "./share-equal";
+import { visiblePoll } from "./visible-poll";
 
 type InputStatus = {
   sendingTo: string | null;
@@ -9,6 +12,9 @@ type InputStatus = {
   connectingTo: string | null;
   flowSession: string | null;
 };
+
+const sameInput = (a: InputStatus, b: InputStatus) =>
+  a.sendingTo === b.sendingTo && a.receivingFrom === b.receivingFrom && a.connectingTo === b.connectingTo && a.flowSession === b.flowSession;
 
 export function useDesktop() {
   const [snapshot, setSnapshot] = useState<DesktopSnapshot | null>(null);
@@ -18,9 +24,13 @@ export function useDesktop() {
   const [busy, setBusy] = useState<string | null>(null);
   const [inputStatus, setInputStatus] = useState<InputStatus>({ sendingTo: null, receivingFrom: null, connectingTo: null, flowSession: null });
   const inputRevision = useRef(0);
+  const snapshotRevision = useRef(0);
   const inFlight = useRef<Promise<void> | null>(null);
   const actions = useRef(new Map<symbol, string>());
   const mounted = useRef(true);
+
+  // An unchanged poll keeps the same objects, so nothing re-renders.
+  const keepSnapshot = useCallback((next: DesktopSnapshot) => { setSnapshot(previous => shareEqual(previous, next)); }, []);
 
   // devices: re-enumerate keyboards and mice instead of using the recent list.
   const refresh = useCallback(async (afterCurrent = false, options?: { devices?: boolean }) => {
@@ -35,13 +45,15 @@ export function useDesktop() {
     const request = (async () => {
       try {
         const revision = inputRevision.current;
+        const snapshotAt = snapshotRevision.current;
         const [next, input] = await Promise.all([
           nativeCommand<DesktopSnapshot>("get_snapshot", devices ? { refreshDevices: true } : undefined),
           nativeCommand<InputStatus>("get_input_status").catch(() => null),
         ]);
         if (mounted.current) {
-          setSnapshot(next);
-          if (input && revision === inputRevision.current) setInputStatus(input);
+          // A snapshot an action returned meanwhile is newer than this one.
+          if (snapshotAt === snapshotRevision.current) keepSnapshot(next);
+          if (input && revision === inputRevision.current) setInputStatus(current => sameInput(current, input) ? current : input);
           setError(null);
         }
       } catch (err) {
@@ -52,7 +64,14 @@ export function useDesktop() {
     })();
     inFlight.current = request;
     try { await request; } finally { if (inFlight.current === request) inFlight.current = null; }
-  }, []);
+  }, [keepSnapshot]);
+
+  /** Shows a snapshot a command just returned, instead of reading another one. */
+  const apply = useCallback((next: DesktopSnapshot) => {
+    snapshotRevision.current += 1;
+    if (mounted.current) { keepSnapshot(next); setError(null); }
+    return next;
+  }, [keepSnapshot]);
 
   useEffect(() => {
     mounted.current = true;
@@ -69,13 +88,15 @@ export function useDesktop() {
     void nativeCommand<Capabilities>("get_capabilities").then(value => {
       if (mounted.current) setCapabilities(value);
     }).catch(err => { if (mounted.current) setError(messageFrom(err)); });
-    const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 5000);
+    // Stops while the window is hidden, including in the tray, and catches up when shown.
+    const stopPoll = visiblePoll(() => void refresh(), 5000, appVisibility);
     const onFocus = () => { void refresh(); };
     window.addEventListener("focus", onFocus);
-    return () => { disposed = true; unlisten?.(); mounted.current = false; window.clearInterval(timer); window.removeEventListener("focus", onFocus); };
+    return () => { disposed = true; unlisten?.(); mounted.current = false; stopPoll(); window.removeEventListener("focus", onFocus); };
   }, [refresh]);
 
-  const run = useCallback(async <T,>(name: string, action: () => Promise<T>, success?: string, options?: { concurrent?: boolean }): Promise<T | undefined> => {
+  // refresh: false when the action already applied the snapshot it returned.
+  const run = useCallback(async <T,>(name: string, action: () => Promise<T>, success?: string, options?: { concurrent?: boolean; refresh?: boolean }): Promise<T | undefined> => {
     if (actions.current.size && !options?.concurrent) {
       toast.info("Wait for the current action to finish.");
       return undefined;
@@ -85,7 +106,7 @@ export function useDesktop() {
     setBusy(name);
     try {
       const value = await action();
-      await refresh(true);
+      if (options?.refresh !== false) await refresh(true);
       if (success) toast.success(success);
       return value;
     } catch (err) {
@@ -101,7 +122,8 @@ export function useDesktop() {
     run("release-flow", () => nativeCommand("release_flow_control", { peerId, session }),
       "Flow control released.", { concurrent: true }), [run]);
 
-  return { snapshot, capabilities, inputStatus, loading, error, busy, refresh, run, returnControl, native: nativeAvailable };
+  return useMemo(() => ({ snapshot, capabilities, inputStatus, loading, error, busy, refresh, apply, run, returnControl, native: nativeAvailable }),
+    [snapshot, capabilities, inputStatus, loading, error, busy, refresh, apply, run, returnControl]);
 }
 
 export type Desktop = ReturnType<typeof useDesktop>;

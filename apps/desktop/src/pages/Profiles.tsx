@@ -18,6 +18,8 @@ import { messageFrom, nativeCommand, utf8Length, type Profile, type RemapStatus,
 import { formatTarget, isModifierKey, isSupportedKey, keyLabel, modifiers, mouseSources, parseTarget, sourceLabel, targetLabel, type Modifier, type Target } from "@/lib/keys";
 import type { Desktop } from "@/lib/use-desktop";
 import { visiblePoll } from "@/lib/visible-poll";
+import { useNow } from "@/lib/use-now";
+import { appVisibility } from "@/lib/app-visibility";
 
 function useRemapStatus(native: boolean) {
   const [status, setStatus] = useState<RemapStatus | null>(null);
@@ -36,12 +38,13 @@ function useRemapStatus(native: boolean) {
   useEffect(() => {
     if (!native) return;
     void load();
-    return visiblePoll(() => void load(), 1500);
+    return visiblePoll(() => void load(), 1500, appVisibility);
   }, [native, load]);
   return { status, setStatus: update, error, load };
 }
 
 export function Profiles({ desktop, intent, onIntentDone }: { desktop: Desktop; intent?: Intent | null; onIntentDone?: () => void }) {
+  useNow(); // Keeps "2 minutes ago" labels moving while nothing else changes.
   const [editor, setEditor] = useState<Profile | "new" | null>(null);
   useEffect(() => { if (intent?.kind === "new-profile") { setEditor("new"); onIntentDone?.(); } }, [intent, onIntentDone]);
   const [removing, setRemoving] = useState<Profile | null>(null);

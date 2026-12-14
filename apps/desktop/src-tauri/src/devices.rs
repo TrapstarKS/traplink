@@ -2,15 +2,73 @@ use crate::model::Device;
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Mutex,
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
-/// How long periodic snapshots reuse the last device list before enumerating again.
-const INVENTORY_TTL: Duration = Duration::from_secs(10);
+/// Without a device-change signature (macOS, Linux), periodic snapshots reuse the last list
+/// this long. It is not a multiple of the 5 s poll, so at most every third poll enumerates.
+/// The same age applies to a list made right after the signature changed (see `Entry`).
+const INVENTORY_TTL: Duration = Duration::from_secs(12);
+/// Without a signature, the Devices page (which asks every 2 s to follow plug and unplug)
+/// accepts a list only this old, so a new device shows up within a few seconds there too.
+const DEVICES_PAGE_TTL: Duration = Duration::from_secs(4);
+/// With an unchanged signature (Windows), the list is enumerated again only after this long.
+/// It catches what the interface list cannot show, such as a Bluetooth LE keyboard
+/// reconnecting on a devnode that stayed present, or a renamed device.
+const SIGNATURE_TTL: Duration = Duration::from_secs(120);
 
-type InventoryCache = Mutex<Option<(Instant, Vec<Device>)>>;
-static INVENTORY_CACHE: InventoryCache = Mutex::new(None);
+struct Entry {
+    at: Instant,
+    /// Signature of the present HID interfaces, taken just before this list was enumerated.
+    signature: Option<u64>,
+    /// The same signature was seen by the previous enumeration. A list made right after a
+    /// change is confirmed once more, in case a new device was not ready to answer yet.
+    settled: bool,
+    /// Order in which this enumeration started.
+    seq: u64,
+    devices: Vec<Device>,
+}
+
+impl Entry {
+    /// `unsigned_ttl` is the longest age accepted when there is no signature.
+    fn fresh(&self, now: Instant, signature: Option<u64>, unsigned_ttl: Duration) -> bool {
+        let age = now.saturating_duration_since(self.at);
+        match (signature, self.signature) {
+            (Some(current), Some(stored)) if self.settled => {
+                current == stored && age < SIGNATURE_TTL
+            }
+            (Some(current), Some(stored)) => current == stored && age < INVENTORY_TTL,
+            _ => age < unsigned_ttl,
+        }
+    }
+}
+
+struct CacheState {
+    entry: Option<Entry>,
+    /// Number of enumerations started.
+    started: u64,
+}
+
+struct InventoryCache {
+    state: Mutex<CacheState>,
+    /// Held while enumerating, so concurrent misses share one enumeration.
+    flight: Mutex<()>,
+}
+
+impl InventoryCache {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(CacheState {
+                entry: None,
+                started: 0,
+            }),
+            flight: Mutex::new(()),
+        }
+    }
+}
+
+static INVENTORY_CACHE: InventoryCache = InventoryCache::new();
 
 #[derive(Clone)]
 struct Collection {
@@ -116,75 +174,211 @@ pub fn inventory() -> Result<Vec<Device>, String> {
     crate::hid_thread::run(inventory_now)?
 }
 
-/// Device list for snapshots. Enumerating HID devices is slow and shares the
-/// HID thread with HID++ requests, so periodic refreshes reuse a recent list.
+/// Device list for snapshots. Enumerating HID devices is slow (it opens every interface
+/// and reads its strings) and shares the HID thread with HID++ requests, so the list is
+/// reused while the set of present HID interfaces is unchanged. On Windows that check is a
+/// cheap Configuration Manager query with no device I/O; elsewhere a short TTL applies.
 /// `force` always enumerates (explicit refresh from the Devices page).
 pub fn inventory_cached(force: bool) -> Result<Vec<Device>, String> {
-    cached(
+    inventory_within(force, INVENTORY_TTL)
+}
+fn inventory_within(force: bool, unsigned_ttl: Duration) -> Result<Vec<Device>, String> {
+    cached_within(
         &INVENTORY_CACHE,
         Instant::now(),
         force,
         crate::hid_thread::busy(),
+        interface_signature,
         inventory,
+        unsigned_ttl,
     )
 }
 
+/// Device list for the Devices page, which polls it to follow plug and unplug.
+#[tauri::command]
+pub async fn get_devices() -> Result<Vec<Device>, String> {
+    tokio::task::spawn_blocking(|| inventory_within(false, DEVICES_PAGE_TTL))
+        .await
+        .map_err(|_| "Device inventory task failed.".to_string())?
+}
+
+#[cfg(test)]
 fn cached(
     cache: &InventoryCache,
     now: Instant,
     force: bool,
     hid_busy: bool,
+    signature: impl Fn() -> Option<u64>,
     enumerate: impl FnOnce() -> Result<Vec<Device>, String>,
 ) -> Result<Vec<Device>, String> {
-    if !force {
-        let cache = cache
-            .lock()
-            .map_err(|_| "Device list lock is unavailable.")?;
-        if let Some((at, devices)) = cache.as_ref() {
-            // While another HID job is queued or running, the last list is better
-            // than blocking the whole snapshot behind it.
-            if hid_busy || now.saturating_duration_since(*at) < INVENTORY_TTL {
-                return Ok(devices.clone());
+    cached_within(
+        cache,
+        now,
+        force,
+        hid_busy,
+        signature,
+        enumerate,
+        INVENTORY_TTL,
+    )
+}
+
+fn cached_within(
+    cache: &InventoryCache,
+    now: Instant,
+    force: bool,
+    hid_busy: bool,
+    signature: impl Fn() -> Option<u64>,
+    enumerate: impl FnOnce() -> Result<Vec<Device>, String>,
+    unsigned_ttl: Duration,
+) -> Result<Vec<Device>, String> {
+    fn unavailable<T>(_: T) -> String {
+        "Device list lock is unavailable.".into()
+    }
+    let arrival = {
+        let state = cache.state.lock().map_err(unavailable)?;
+        if !force {
+            if let Some(entry) = &state.entry {
+                // While another HID job is queued or running, the last list is better
+                // than blocking the whole snapshot behind it.
+                if hid_busy || entry.fresh(now, signature(), unsigned_ttl) {
+                    return Ok(entry.devices.clone());
+                }
             }
         }
-    }
-    let devices = enumerate()?;
-    if let Ok(mut cache) = cache.lock() {
-        if !matches!(cache.as_ref(), Some((at, _)) if *at > now) {
-            *cache = Some((now, devices.clone()));
+        state.started
+    };
+    // Single flight: wait for an enumeration already running instead of queueing another.
+    let _flight = cache.flight.lock().unwrap_or_else(PoisonError::into_inner);
+    let current = signature();
+    let seq = {
+        let mut state = cache.state.lock().map_err(unavailable)?;
+        if let Some(entry) = &state.entry {
+            // A forced refresh only reuses an enumeration that started after it was asked for.
+            let joined = if force {
+                entry.seq > arrival
+            } else {
+                entry.fresh(now, current, unsigned_ttl)
+            };
+            if joined {
+                return Ok(entry.devices.clone());
+            }
         }
-    }
+        state.started += 1;
+        state.started
+    };
+    let devices = enumerate()?;
+    let mut state = cache.state.lock().map_err(unavailable)?;
+    let settled = current.is_some()
+        && state
+            .entry
+            .as_ref()
+            .is_some_and(|previous| previous.signature == current);
+    state.entry = Some(Entry {
+        at: now,
+        signature: current,
+        settled,
+        seq,
+        devices: devices.clone(),
+    });
     Ok(devices)
 }
 
 fn inventory_now() -> Result<Vec<Device>, String> {
-    let api = hidapi::HidApi::new().map_err(|e| format!("HID inventory unavailable: {e}"))?;
-    let collections = api
-        .device_list()
-        .map(|info| {
-            let path = info.path().to_string_lossy();
-            Collection {
-                id: path_id(info.path().to_bytes()),
-                physical_id: physical_identity(&path),
-                name: info
-                    .product_string()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("Connected input device")
-                    .into(),
-                vendor_id: info.vendor_id(),
-                product_id: info.product_id(),
-                transport: format!("{:?}", info.bus_type()).to_lowercase(),
-                serial: info
-                    .serial_number()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                manufacturer: info.manufacturer_string().map(str::to_owned),
-                usage_page: info.usage_page(),
-                usage: info.usage(),
-            }
-        })
+    let collections = crate::hid_thread::with_api(|api, fresh| {
+        if !fresh {
+            api.refresh_devices()?;
+        }
+        crate::hidpp::remember_targets(api.device_list());
+        Ok::<_, hidapi::HidError>(api.device_list().map(collection).collect::<Vec<_>>())
+    })
+    .and_then(|collections| collections)
+    .map_err(|e| format!("HID inventory unavailable: {e}"))?;
+    let devices = grouped_inventory(collections);
+    crate::hidpp::retain_readings(&devices);
+    Ok(devices)
+}
+
+fn collection(info: &hidapi::DeviceInfo) -> Collection {
+    let path = info.path().to_string_lossy();
+    Collection {
+        id: path_id(info.path().to_bytes()),
+        physical_id: physical_identity(&path),
+        name: info
+            .product_string()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Connected input device")
+            .into(),
+        vendor_id: info.vendor_id(),
+        product_id: info.product_id(),
+        transport: format!("{:?}", info.bus_type()).to_lowercase(),
+        serial: info
+            .serial_number()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
+        manufacturer: info.manufacturer_string().map(str::to_owned),
+        usage_page: info.usage_page(),
+        usage: info.usage(),
+    }
+}
+
+/// Signature of the present HID interface paths: the same list hidapi walks to enumerate,
+/// read from the Configuration Manager without opening any device (well under 1 ms).
+#[cfg(target_os = "windows")]
+fn interface_signature() -> Option<u64> {
+    use windows_sys::{core::GUID, Win32::Devices::DeviceAndDriverInstallation::*};
+    // GUID_DEVINTERFACE_HID, the class HidD_GetHidGuid returns.
+    const HID_INTERFACE: GUID = GUID::from_u128(0x4d1e55b2_f16f_11cf_88cb_001111000030);
+    // The list can grow between the size query and the read; retry a few times.
+    for _ in 0..4 {
+        let mut length = 0u32;
+        let result = unsafe {
+            CM_Get_Device_Interface_List_SizeW(
+                &mut length,
+                &HID_INTERFACE,
+                std::ptr::null(),
+                CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+            )
+        };
+        if result != CR_SUCCESS || length == 0 {
+            return None;
+        }
+        let mut list = vec![0u16; length as usize];
+        let result = unsafe {
+            CM_Get_Device_Interface_ListW(
+                &HID_INTERFACE,
+                std::ptr::null(),
+                list.as_mut_ptr(),
+                length,
+                CM_GET_DEVICE_INTERFACE_LIST_PRESENT,
+            )
+        };
+        match result {
+            CR_SUCCESS => return Some(list_signature(&list)),
+            CR_BUFFER_SMALL => continue,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// No cheap change check here: the TTL decides when to enumerate again.
+#[cfg(not(target_os = "windows"))]
+fn interface_signature() -> Option<u64> {
+    None
+}
+
+/// Order-independent hash of a NUL-separated (multi-sz) list of interface paths.
+#[cfg(any(target_os = "windows", test))]
+fn list_signature(list: &[u16]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut paths: Vec<&[u16]> = list
+        .split(|unit| *unit == 0)
+        .filter(|path| !path.is_empty())
         .collect();
-    Ok(grouped_inventory(collections))
+    paths.sort_unstable();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    paths.hash(&mut hasher);
+    hasher.finish()
 }
 fn physical_identity(path: &str) -> String {
     #[cfg(target_os = "windows")]
@@ -340,54 +534,311 @@ mod tests {
             .unwrap()
     }
 
+    fn counted<'a>(
+        calls: &'a std::sync::atomic::AtomicU32,
+        id: &'static str,
+    ) -> impl FnOnce() -> Result<Vec<Device>, String> + 'a {
+        move || {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(vec![device(id)])
+        }
+    }
+    fn no_signature() -> Option<u64> {
+        None
+    }
+
     #[test]
     fn snapshot_inventory_is_cached_until_ttl_or_forced() {
-        fn counted<'a>(
-            calls: &'a std::cell::Cell<u32>,
-            id: &'static str,
-        ) -> impl FnOnce() -> Result<Vec<Device>, String> + 'a {
-            move || {
-                calls.set(calls.get() + 1);
-                Ok(vec![device(id)])
-            }
-        }
-        let cache: InventoryCache = Mutex::new(None);
-        let calls = std::cell::Cell::new(0);
+        let cache = InventoryCache::new();
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let count = || calls.load(std::sync::atomic::Ordering::SeqCst);
         let enumerate = |id| counted(&calls, id);
         let start = Instant::now();
-        let first = cached(&cache, start, false, false, enumerate("a")).unwrap();
+        let first = cached(&cache, start, false, false, no_signature, enumerate("a")).unwrap();
         let second = cached(
             &cache,
             start + Duration::from_secs(5),
             false,
             false,
+            no_signature,
             enumerate("b"),
         );
-        assert_eq!(calls.get(), 1);
+        assert_eq!(count(), 1);
         assert_eq!(first[0].id, second.unwrap()[0].id);
         let later = start + INVENTORY_TTL + Duration::from_secs(1);
-        let refreshed = cached(&cache, later, false, false, enumerate("c")).unwrap();
-        assert_eq!((calls.get(), refreshed[0].name.as_str()), (2, "c"));
-        let forced = cached(&cache, later, true, false, enumerate("d")).unwrap();
-        assert_eq!((calls.get(), forced[0].name.as_str()), (3, "d"));
+        let refreshed = cached(&cache, later, false, false, no_signature, enumerate("c")).unwrap();
+        assert_eq!((count(), refreshed[0].name.as_str()), (2, "c"));
+        let forced = cached(&cache, later, true, false, no_signature, enumerate("d")).unwrap();
+        assert_eq!((count(), forced[0].name.as_str()), (3, "d"));
         let busy = cached(
             &cache,
             later + INVENTORY_TTL * 3,
             false,
             true,
+            no_signature,
             enumerate("e"),
         );
-        assert_eq!((calls.get(), busy.unwrap()[0].name.as_str()), (3, "d"));
+        assert_eq!((count(), busy.unwrap()[0].name.as_str()), (3, "d"));
+    }
+
+    #[test]
+    fn the_devices_page_takes_a_shorter_age_without_a_signature() {
+        let cache = InventoryCache::new();
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let start = Instant::now();
+        cached(
+            &cache,
+            start,
+            false,
+            false,
+            no_signature,
+            counted(&calls, "a"),
+        )
+        .unwrap();
+        let page = |at, id| {
+            cached_within(
+                &cache,
+                at,
+                false,
+                false,
+                no_signature,
+                counted(&calls, id),
+                DEVICES_PAGE_TTL,
+            )
+            .unwrap()
+        };
+        assert_eq!(page(start + Duration::from_secs(2), "b")[0].name, "a");
+        let plugged = start + DEVICES_PAGE_TTL + Duration::from_millis(1);
+        assert_eq!(page(plugged, "c")[0].name, "c", "listed again for the page");
+        // Snapshots keep their longer age and reuse the page's list.
+        let snapshot = cached(
+            &cache,
+            plugged + Duration::from_secs(8),
+            false,
+            false,
+            no_signature,
+            counted(&calls, "d"),
+        )
+        .unwrap();
+        assert_eq!(snapshot[0].name, "c");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]
     fn snapshot_inventory_errors_are_not_cached() {
-        let cache: InventoryCache = Mutex::new(None);
+        let cache = InventoryCache::new();
         let start = Instant::now();
-        assert!(cached(&cache, start, false, false, || Err("x".into())).is_err());
-        assert!(cache.lock().unwrap().is_none());
-        let devices = cached(&cache, start, false, true, || Ok(vec![device("a")])).unwrap();
+        assert!(cached(&cache, start, false, false, || Some(1), || Err("x".into())).is_err());
+        assert!(cache.state.lock().unwrap().entry.is_none());
+        let devices = cached(
+            &cache,
+            start,
+            false,
+            true,
+            || Some(1),
+            || Ok(vec![device("a")]),
+        )
+        .unwrap();
         assert_eq!(devices.len(), 1);
+    }
+
+    /// Polls every 5 s (plus timer lateness) like the app's snapshot timer.
+    fn polls(count: u32) -> impl Iterator<Item = Duration> {
+        (0..count).map(|i| Duration::from_secs(5 * i as u64) + Duration::from_millis(i as u64))
+    }
+
+    #[test]
+    fn ttl_without_signature_enumerates_at_most_every_third_poll() {
+        let cache = InventoryCache::new();
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let start = Instant::now();
+        for offset in polls(20) {
+            cached(
+                &cache,
+                start + offset,
+                false,
+                false,
+                no_signature,
+                counted(&calls, "a"),
+            )
+            .unwrap();
+        }
+        // Polls 0, 15, 30, ... 90 s: 7 of 20, instead of every other poll with a 10 s TTL.
+        assert_eq!(calls.into_inner(), 7);
+    }
+
+    #[test]
+    fn unchanged_signature_skips_enumeration_and_a_change_enumerates_once() {
+        let cache = InventoryCache::new();
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let start = Instant::now();
+        for offset in polls(20) {
+            cached(
+                &cache,
+                start + offset,
+                false,
+                false,
+                || Some(7),
+                counted(&calls, "a"),
+            )
+            .unwrap();
+        }
+        // The first list plus one confirmation once it is INVENTORY_TTL old.
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // A device is plugged in: the next poll enumerates, and the new list is confirmed
+        // once more after INVENTORY_TTL. Nothing else enumerates within SIGNATURE_TTL.
+        let changed = start + Duration::from_secs(100);
+        for offset in polls(20) {
+            let devices = cached(
+                &cache,
+                changed + offset,
+                false,
+                false,
+                || Some(8),
+                counted(&calls, "b"),
+            )
+            .unwrap();
+            assert_eq!(devices[0].id, "b");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 4);
+        // The backstop still enumerates a settled list eventually.
+        let late = changed + SIGNATURE_TTL + Duration::from_secs(30);
+        cached(&cache, late, false, false, || Some(8), counted(&calls, "c")).unwrap();
+        assert_eq!(calls.into_inner(), 5);
+    }
+
+    #[test]
+    fn concurrent_misses_share_one_enumeration() {
+        let cache = InventoryCache::new();
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let start = Instant::now();
+        let (cache, calls) = (&cache, &calls);
+        std::thread::scope(|scope| {
+            let first = scope.spawn(move || {
+                cached(
+                    cache,
+                    start,
+                    false,
+                    false,
+                    || Some(1),
+                    move || {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        started.send(()).unwrap();
+                        hold.recv().unwrap();
+                        Ok(vec![device("prewarm")])
+                    },
+                )
+            });
+            wait_started.recv().unwrap();
+            // A snapshot arrives with an empty cache while the prewarm is enumerating.
+            let second = scope.spawn(move || {
+                cached(
+                    cache,
+                    start,
+                    false,
+                    false,
+                    || Some(1),
+                    counted(calls, "second"),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            release.send(()).unwrap();
+            assert_eq!(first.join().unwrap().unwrap()[0].id, "prewarm");
+            assert_eq!(second.join().unwrap().unwrap()[0].id, "prewarm");
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn forced_refresh_does_not_reuse_an_enumeration_that_started_earlier() {
+        let cache = InventoryCache::new();
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        let (started, wait_started) = std::sync::mpsc::channel();
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let start = Instant::now();
+        let (cache, calls) = (&cache, &calls);
+        std::thread::scope(|scope| {
+            let poll = scope.spawn(move || {
+                cached(
+                    cache,
+                    start,
+                    false,
+                    false,
+                    || Some(1),
+                    move || {
+                        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        started.send(()).unwrap();
+                        hold.recv().unwrap();
+                        Ok(vec![device("before-click")])
+                    },
+                )
+            });
+            wait_started.recv().unwrap();
+            let forced = scope.spawn(move || {
+                cached(
+                    cache,
+                    start,
+                    true,
+                    true,
+                    || Some(1),
+                    counted(calls, "after-click"),
+                )
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            release.send(()).unwrap();
+            poll.join().unwrap().unwrap();
+            assert_eq!(forced.join().unwrap().unwrap()[0].id, "after-click");
+        });
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn interface_list_signature_ignores_order_and_sees_changes() {
+        let list = |paths: &[&str]| -> Vec<u16> {
+            let mut units: Vec<u16> = paths
+                .iter()
+                .flat_map(|path| path.encode_utf16().chain(Some(0)))
+                .collect();
+            units.push(0);
+            units
+        };
+        let a = list_signature(&list(&["\\\\?\\hid#a", "\\\\?\\hid#b"]));
+        assert_eq!(a, list_signature(&list(&["\\\\?\\hid#b", "\\\\?\\hid#a"])));
+        assert_ne!(a, list_signature(&list(&["\\\\?\\hid#a"])));
+        assert_ne!(
+            a,
+            list_signature(&list(&["\\\\?\\hid#a", "\\\\?\\hid#b", "\\\\?\\hid#c"]))
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_interface_signature_is_stable_without_changes() {
+        let first = interface_signature().expect("HID interface list");
+        assert_eq!(interface_signature(), Some(first));
+    }
+
+    /// Measures the change check and a steady-state poll on this machine's real devices.
+    /// Run with `cargo test --release inventory_poll_benchmark -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn inventory_poll_benchmark() {
+        let start = Instant::now();
+        for _ in 0..1000 {
+            interface_signature();
+        }
+        println!("interface signature: {:?} per call", start.elapsed() / 1000);
+        let start = Instant::now();
+        inventory().unwrap();
+        println!("full enumeration: {:?}", start.elapsed());
+        inventory_cached(true).unwrap();
+        let start = Instant::now();
+        for _ in 0..100 {
+            inventory_cached(false).unwrap();
+        }
+        println!("steady-state poll: {:?} per call", start.elapsed() / 100);
     }
 
     #[test]

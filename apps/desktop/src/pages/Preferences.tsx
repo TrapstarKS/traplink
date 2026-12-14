@@ -59,7 +59,8 @@ export function Preferences({ desktop }: { desktop: Desktop }) {
     const base = JSON.parse(baseline) as Settings;
     const edited = mergeSettingsDraft(desktop.snapshot?.settings ?? base, base, draft);
     const settings = { ...edited, deviceName: edited.deviceName.trim(), authServerUrl: edited.authServerUrl.trim(), downloadDirectory: edited.downloadDirectory.trim() };
-    const saved = await desktop.run("save-settings", () => nativeCommand<DesktopSnapshot>("update_settings", { settings, base }), "Preferences saved.");
+    // update_settings returns the saved state, so there is no need to read it again.
+    const saved = await desktop.run("save-settings", async () => desktop.apply(await nativeCommand<DesktopSnapshot>("update_settings", { settings, base })), "Preferences saved.", { refresh: false });
     if (saved) { setDraft(saved.settings); setBaseline(JSON.stringify(saved.settings)); }
   }
   async function selectDirectory() {

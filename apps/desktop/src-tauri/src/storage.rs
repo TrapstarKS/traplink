@@ -1,9 +1,13 @@
 use crate::model::*;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsString,
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
+    time::SystemTime,
 };
 use uuid::Uuid;
 
@@ -181,24 +185,78 @@ pub fn backup_path(directory: &Path, id: &str) -> Result<PathBuf, String> {
     let id = Uuid::parse_str(id).map_err(|_| "Invalid backup ID.")?;
     Ok(directory.join("backups").join(format!("{id}.json")))
 }
-pub fn backups(directory: &Path) -> Vec<Backup> {
-    let Ok(entries) = fs::read_dir(directory.join("backups")) else {
-        return vec![];
-    };
-    let mut result: Vec<Backup> = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            if entry.path().extension().is_none_or(|ext| ext != "json") {
-                return None;
+/// The saved backups list, kept per file and checked against the file's size and modification
+/// time, so a snapshot does not parse every backup again. Any write, replacement or removal,
+/// by TrapLink or by hand, changes that key, so no other code has to invalidate it.
+#[derive(Default)]
+pub struct BackupIndex(Mutex<HashMap<OsString, IndexedBackup>>);
+struct IndexedBackup {
+    len: u64,
+    modified: SystemTime,
+    /// `None` for a file that is not a valid backup, so it stays hidden without a new parse.
+    backup: Option<Backup>,
+}
+impl BackupIndex {
+    /// Lists valid backups, newest first.
+    pub fn list(&self, directory: &Path) -> Vec<Backup> {
+        let mut index = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Ok(entries) = fs::read_dir(directory.join("backups")) else {
+            index.clear();
+            return vec![];
+        };
+        let mut seen = HashSet::new();
+        let mut result = vec![];
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if path.extension().is_none_or(|ext| ext != "json") {
+                continue;
             }
-            read_document::<BackupDocument>(&entry.path())
-                .ok()
-                .filter(|doc| doc.validate().is_ok())
-                .map(|doc| doc.backup)
-        })
-        .collect();
-    result.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-    result
+            let Some((len, modified)) = file_stamp(&entry) else {
+                result.extend(listed_backup(&path));
+                continue;
+            };
+            let name = entry.file_name();
+            let hit = index
+                .get(&name)
+                .filter(|cached| cached.len == len && cached.modified == modified)
+                .map(|cached| cached.backup.clone());
+            let backup = match hit {
+                Some(backup) => backup,
+                None => {
+                    let backup = listed_backup(&path);
+                    let cached = IndexedBackup {
+                        len,
+                        modified,
+                        backup: backup.clone(),
+                    };
+                    index.insert(name.clone(), cached);
+                    backup
+                }
+            };
+            seen.insert(name);
+            result.extend(backup);
+        }
+        index.retain(|name, _| seen.contains(name));
+        result.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+        result
+    }
+}
+/// The listing entry of a backup file, or `None` when it is not a valid backup.
+fn listed_backup(path: &Path) -> Option<Backup> {
+    read_document::<BackupDocument>(path)
+        .ok()
+        .filter(|doc| doc.validate().is_ok())
+        .map(|doc| doc.backup)
+}
+/// Size and modification time of a folder entry, following a symbolic link to its target.
+fn file_stamp(entry: &fs::DirEntry) -> Option<(u64, SystemTime)> {
+    let meta = entry.metadata().ok()?;
+    let meta = if meta.file_type().is_symlink() {
+        fs::metadata(entry.path()).ok()?
+    } else {
+        meta
+    };
+    Some((meta.len(), meta.modified().ok()?))
 }
 
 #[cfg(test)]
@@ -244,6 +302,82 @@ mod tests {
         };
         write_document(&backup_path(directory, &doc.backup.id).unwrap(), &doc).unwrap();
         doc.backup.id
+    }
+    /// Swaps in `bytes` the way `write_document` does (a renamed sibling file), but with the
+    /// old modification time, so only the contents differ from what the index saw.
+    fn replace_keeping_time(path: &Path, bytes: &[u8], modified: SystemTime) {
+        let staged = path.with_extension("staged");
+        fs::write(&staged, bytes).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&staged)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
+        fs::rename(&staged, path).unwrap();
+    }
+    #[test]
+    fn backup_list_is_parsed_once_until_a_file_changes() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = BackupIndex::default();
+        let id = saved_backup(directory.path(), "First");
+        saved_backup(directory.path(), "Other");
+        let names = |index: &BackupIndex| {
+            let mut names: Vec<String> = index
+                .list(directory.path())
+                .into_iter()
+                .map(|b| b.name)
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(names(&index), ["First", "Other"]);
+        let path = backup_path(directory.path(), &id).unwrap();
+        let modified = index.0.lock().unwrap()[&OsString::from(format!("{id}.json"))].modified;
+        let renamed = fs::read_to_string(&path)
+            .unwrap()
+            .replace("\"First\"", "\"Fir5t\"");
+        replace_keeping_time(&path, renamed.as_bytes(), modified);
+        assert_eq!(
+            names(&index),
+            ["First", "Other"],
+            "same size and time: the cached entry is used"
+        );
+        replace_keeping_time(
+            &path,
+            renamed.as_bytes(),
+            modified + std::time::Duration::from_secs(2),
+        );
+        assert_eq!(names(&index), ["Fir5t", "Other"]);
+        assert_eq!(names(&BackupIndex::default()), ["Fir5t", "Other"]);
+    }
+    #[test]
+    fn backup_list_follows_new_and_removed_files_and_hides_invalid_ones() {
+        let directory = tempfile::tempdir().unwrap();
+        let index = BackupIndex::default();
+        assert!(index.list(directory.path()).is_empty());
+        let first = saved_backup(directory.path(), "First");
+        assert_eq!(index.list(directory.path()).len(), 1);
+        let second = saved_backup(directory.path(), "Second");
+        let backups = directory.path().join("backups");
+        fs::write(backups.join(format!("{}.json", Uuid::new_v4())), b"{").unwrap();
+        let wrong = fs::read_to_string(backup_path(directory.path(), &second).unwrap())
+            .unwrap()
+            .replace("traplink-backup", "something-else");
+        fs::write(backups.join(format!("{}.json", Uuid::new_v4())), wrong).unwrap();
+        fs::write(backups.join("notes.txt"), b"not a backup").unwrap();
+        let listed = index.list(directory.path());
+        assert_eq!(listed.len(), 2, "corrupt and foreign files stay hidden");
+        assert_eq!(index.list(directory.path()).len(), 2);
+        fs::remove_file(backup_path(directory.path(), &first).unwrap()).unwrap();
+        let listed = index.list(directory.path());
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, second);
+        assert_eq!(
+            index.0.lock().unwrap().len(),
+            3,
+            "removed files leave the index"
+        );
     }
     #[test]
     fn export_replaces_a_file_confirmed_in_the_save_dialog() {

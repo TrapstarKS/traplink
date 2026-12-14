@@ -12,10 +12,12 @@ import { BusyIcon, ConfirmDialog, EmptyState, formattedDate, IconButton, PageHea
 import type { Intent } from "@/App";
 import { chooseFile, nativeCommand, saveBackupFile, type Backup } from "@/lib/bridge";
 import type { Desktop } from "@/lib/use-desktop";
+import { useNow } from "@/lib/use-now";
 
 type BackupAction = { backup: Backup; kind: "restore" | "delete" };
 
 export function Backups({ desktop, onAccount, intent, onIntentDone }: { desktop: Desktop; onAccount: () => void; intent?: Intent | null; onIntentDone?: () => void }) {
+  useNow(); // Keeps "2 minutes ago" labels moving while nothing else changes.
   const [creating, setCreating] = useState(false);
   useEffect(() => { if (intent?.kind === "new-backup") { setCreating(true); onIntentDone?.(); } }, [intent, onIntentDone]);
   const [name, setName] = useState("");

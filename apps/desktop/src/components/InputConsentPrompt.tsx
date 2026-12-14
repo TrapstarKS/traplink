@@ -4,6 +4,8 @@ import { toast } from "sonner";
 import { AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle } from "@/components/ui/alert-dialog";
 import { BusyIcon } from "@/components/common";
 import { messageFrom, nativeAvailable, nativeCommand } from "@/lib/bridge";
+import { appVisibility } from "@/lib/app-visibility";
+import { visiblePoll } from "@/lib/visible-poll";
 
 const isMac = typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
 
@@ -27,10 +29,11 @@ export function InputConsentPrompt({ onAnswered }: { onAnswered: () => void }) {
     return () => { cancelled = true; unlisten?.(); };
   }, [refresh]);
 
+  // New requests arrive through the event above (the window is shown first), never this poll.
+  // The poll only notices answered or expired requests, so it can wait while the window is hidden.
   useEffect(() => {
     if (!current) return;
-    const timer = window.setInterval(() => void refresh(), 2000);
-    return () => window.clearInterval(timer);
+    return visiblePoll(() => void refresh(), 2000, appVisibility);
   }, [current, refresh]);
 
   async function answer(allow: boolean) {

@@ -10,18 +10,25 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { ConfirmDialog, EmptyState, formattedDate, IconButton, PlatformName, relativeDate } from "@/components/common";
 import { listAccountDevices, messageFrom, revokeAccountDevice, type AccountDevice } from "@/lib/bridge";
 import type { Desktop } from "@/lib/use-desktop";
+import { appVisibility } from "@/lib/app-visibility";
+import { useNow } from "@/lib/use-now";
+
+/** Coming back to the window or the page reloads a list older than this. */
+const RELOAD_AFTER_MS = 60_000;
 
 /** The signed-in account's computers, with revoke for lost or unused ones. */
-export function AccountDevices({ desktop, onSignOut }: { desktop: Desktop; onSignOut: () => void }) {
+export function AccountDevices({ desktop, active = true, onSignOut }: { desktop: Desktop; active?: boolean; onSignOut: () => void }) {
   const [devices, setDevices] = useState<AccountDevice[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [revoking, setRevoking] = useState<AccountDevice | null>(null);
   const request = useRef(0);
+  const loadedAt = useRef(0);
   const { refresh, run, busy } = desktop;
 
   const load = useCallback(async () => {
     const current = ++request.current;
+    loadedAt.current = Date.now();
     setLoading(true); setError(null);
     try {
       const list = await listAccountDevices();
@@ -35,6 +42,15 @@ export function AccountDevices({ desktop, onSignOut }: { desktop: Desktop; onSig
     }
   }, [refresh]);
   useEffect(() => { void load(); return () => { request.current += 1; }; }, [load]);
+  // Shows computers revoked or added elsewhere when the user comes back, at most once a minute.
+  useEffect(() => {
+    if (!active) return;
+    const reloadIfOld = () => { if (!appVisibility.hidden && Date.now() - loadedAt.current >= RELOAD_AFTER_MS) void load(); };
+    reloadIfOld();
+    window.addEventListener("focus", reloadIfOld);
+    appVisibility.addEventListener("visibilitychange", reloadIfOld);
+    return () => { window.removeEventListener("focus", reloadIfOld); appVisibility.removeEventListener("visibilitychange", reloadIfOld); };
+  }, [active, load]);
 
   async function revoke() {
     if (!revoking) return;
@@ -49,6 +65,8 @@ export function AccountDevices({ desktop, onSignOut }: { desktop: Desktop; onSig
     else { toast.success("Device revoked."); void load(); }
   }
 
+  // Keeps "Last seen", "Expires" and the expired badge current.
+  useNow();
   const now = Date.now();
   return <Card className="account-devices">
     <CardHeader className="account-devices-header">

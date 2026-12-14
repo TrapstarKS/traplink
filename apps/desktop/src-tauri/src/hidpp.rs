@@ -1,7 +1,9 @@
-use hidapi::{BusType, DeviceInfo, HidApi, HidDevice};
+use hidapi::{BusType, DeviceInfo, HidDevice};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
+    ffi::CString,
     sync::{
         atomic::{AtomicUsize, Ordering},
         Mutex,
@@ -50,13 +52,17 @@ impl KeyboardSettings {
 }
 
 pub fn get_keyboard_settings(device_id: &str) -> Result<KeyboardSettings, String> {
-    let device_id = device_id.to_owned();
-    crate::hid_thread::run(move || operate(&device_id, None))?
+    let owned = device_id.to_owned();
+    let result = crate::hid_thread::run(move || operate(&owned, None)).and_then(|r| r);
+    record_keyboard(&READINGS, device_id, &result, false, crate::model::now());
+    result
 }
 
 pub fn set_fn_inversion(device_id: &str, enabled: bool) -> Result<KeyboardSettings, String> {
-    let device_id = device_id.to_owned();
-    crate::hid_thread::run(move || operate(&device_id, Some(enabled)))?
+    let owned = device_id.to_owned();
+    let result = crate::hid_thread::run(move || operate(&owned, Some(enabled))).and_then(|r| r);
+    record_keyboard(&READINGS, device_id, &result, true, crate::model::now());
+    result
 }
 
 fn operate(device_id: &str, desired: Option<bool>) -> Result<KeyboardSettings, String> {
@@ -90,39 +96,198 @@ fn with_session<T>(
     let _guard = DEVICE_GATE
         .try_lock()
         .map_err(|_| "Another keyboard settings request is in progress. Try again shortly.")?;
-    let api = HidApi::new().map_err(|_| "HID access is unavailable on this computer.")?;
-    let matches = api
-        .device_list()
-        .filter(|info| path_id(info.path().to_bytes()) == device_id);
-    let info = prefer_valid_collection(matches, |info| validate_target(info).is_ok())
+    let known = TARGETS
+        .lock()
+        .ok()
+        .and_then(|targets| targets.get(device_id).cloned());
+    let opened = resolve(
+        known,
+        open_known,
+        || enumerate_targets(device_id),
+        |target| open(target).map(|device| (device, target.clone())),
+    )?;
+    let outcome = opened.and_then(|(device, target)| session(device, &target, run));
+    if matches!(outcome, Err(ProtocolError::Transport)) {
+        // The device may have gone away; resolve it from a fresh enumeration next time.
+        forget_target(device_id);
+    }
+    Ok(outcome)
+}
+
+/// Resolves a device ID to an opened collection: the remembered path first, then a fresh
+/// enumeration when the ID is unknown or the remembered path fails to open or verify (as
+/// every request did before paths were remembered). Nothing is sent before this returns.
+fn resolve<D>(
+    known: Option<Vec<Target>>,
+    open_known: impl FnOnce(&[Target]) -> Option<D>,
+    enumerate: impl FnOnce() -> Result<Vec<Target>, String>,
+    open_fresh: impl FnOnce(&Target) -> Result<D, ProtocolError>,
+) -> Result<Result<D, ProtocolError>, String> {
+    if let Some(opened) = known.as_deref().and_then(open_known) {
+        return Ok(Ok(opened));
+    }
+    let targets = enumerate()?;
+    let target = prefer_valid_collection(targets.iter(), |t| t.meta.validate().is_ok())
         .ok_or("The selected HID device is no longer present. Refresh the device list.")?;
-    Ok((|| {
-        validate_target(info)?;
-        let device = info.open_device(&api).map_err(|_| {
+    Ok(target.meta.validate().and_then(|()| open_fresh(target)))
+}
+
+/// Enumerates every HID device again on the long-lived context and returns the collections
+/// with this ID. Runs on the HID thread.
+fn enumerate_targets(device_id: &str) -> Result<Vec<Target>, String> {
+    crate::hid_thread::with_api(|api, fresh| {
+        if !fresh {
+            api.refresh_devices()?;
+        }
+        remember_targets(api.device_list());
+        Ok(api
+            .device_list()
+            .filter(|info| path_id(info.path().to_bytes()) == device_id)
+            .map(Target::of)
+            .collect())
+    })
+    .and_then(|targets| targets)
+    .map_err(|_| "HID access is unavailable on this computer.".to_string())
+}
+
+/// A HID collection that HID++ requests may open, remembered from an enumeration.
+/// Paths stay in the backend: the frontend only ever sends the hashed ID.
+#[derive(Clone)]
+struct Target {
+    path: CString,
+    meta: Meta,
+}
+
+/// Collection metadata that decides whether HID++ may be sent to it.
+#[derive(Clone, Copy, Debug)]
+struct Meta {
+    vendor_id: u16,
+    product_id: u16,
+    usage_page: u16,
+    usage: u16,
+    bus: BusType,
+}
+
+impl Meta {
+    fn of(info: &DeviceInfo) -> Self {
+        Self {
+            vendor_id: info.vendor_id(),
+            product_id: info.product_id(),
+            usage_page: info.usage_page(),
+            usage: info.usage(),
+            bus: info.bus_type(),
+        }
+    }
+
+    fn validate(self) -> Result<(), ProtocolError> {
+        validate_target_metadata(
+            self.vendor_id,
+            self.product_id,
+            self.usage_page,
+            self.usage,
+            self.bus,
+        )
+    }
+}
+
+impl Target {
+    fn of(info: &DeviceInfo) -> Self {
+        Self {
+            path: info.path().to_owned(),
+            meta: Meta::of(info),
+        }
+    }
+}
+
+/// Logitech collections from the last enumeration, keyed by collection ID. Several
+/// collections can share one path (and so one ID) on macOS.
+static TARGETS: Mutex<BTreeMap<String, Vec<Target>>> = Mutex::new(BTreeMap::new());
+
+/// Remembers the Logitech collections of an enumeration, so a HID++ request can open its
+/// device directly instead of enumerating every HID device first.
+pub fn remember_targets<'a>(list: impl Iterator<Item = &'a DeviceInfo>) {
+    let mut targets: BTreeMap<String, Vec<Target>> = BTreeMap::new();
+    for info in list.filter(|info| info.vendor_id() == LOGITECH) {
+        targets
+            .entry(path_id(info.path().to_bytes()))
+            .or_default()
+            .push(Target::of(info));
+    }
+    if let Ok(mut cache) = TARGETS.lock() {
+        *cache = targets;
+    }
+}
+
+fn forget_target(device_id: &str) {
+    if let Ok(mut cache) = TARGETS.lock() {
+        cache.remove(device_id);
+    }
+}
+
+/// Opens a remembered collection and checks the opened handle before any HID++ request.
+/// None means the caller must enumerate again; nothing has been sent to the device.
+fn open_known(targets: &[Target]) -> Option<(HidDevice, Target)> {
+    let target = prefer_valid_collection(targets.iter(), |t| t.meta.validate().is_ok())?;
+    target.meta.validate().ok()?;
+    let device = open(target).ok()?;
+    let opened = Meta::of(&device.get_device_info().ok()?);
+    // Windows reports the opened collection's own usage. macOS reports the device's primary
+    // usage for every collection on a shared path, so the remembered usage is checked there.
+    opened_matches(target.meta, opened, cfg!(target_os = "windows"))
+        .then(|| (device, target.clone()))
+}
+
+fn opened_matches(remembered: Meta, opened: Meta, own_usage: bool) -> bool {
+    let opened = if own_usage {
+        opened
+    } else {
+        Meta {
+            usage_page: remembered.usage_page,
+            usage: remembered.usage,
+            ..opened
+        }
+    };
+    opened.vendor_id == remembered.vendor_id
+        && opened.product_id == remembered.product_id
+        && (opened.usage_page, opened.usage) == (remembered.usage_page, remembered.usage)
+        && opened.bus as u8 == remembered.bus as u8
+        && opened.validate().is_ok()
+}
+
+fn open(target: &Target) -> Result<HidDevice, ProtocolError> {
+    crate::hid_thread::with_api(|api, _| api.open_path(&target.path))
+        .and_then(|device| device)
+        .map_err(|_| {
             ProtocolError::Invalid(
                 "Cannot open this HID++ collection. Check OS device permissions or close another device manager.",
             )
-        })?;
-        let mut descriptor = [0; hidapi::MAX_REPORT_DESCRIPTOR_SIZE];
-        let size = device.get_report_descriptor(&mut descriptor).map_err(|_| {
-            ProtocolError::Invalid(
-                "The operating system cannot read this collection's HID report descriptor.",
-            )
-        })?;
-        if size == descriptor.len() {
-            return Err(ProtocolError::Invalid(
-                "The HID report descriptor is too large to verify safely.",
-            ));
-        }
-        let reports = ReportSupport::parse(&descriptor[..size])?;
-        let mut session = Session {
-            device,
-            reports,
-            allow_zero_index: matches!(info.bus_type(), BusType::Bluetooth),
-            deadline: Instant::now() + OPERATION_TIMEOUT,
-        };
-        run(&mut session)
-    })())
+        })
+}
+
+fn session<T>(
+    device: HidDevice,
+    target: &Target,
+    run: impl FnOnce(&mut Session) -> Result<T, ProtocolError>,
+) -> Result<T, ProtocolError> {
+    let mut descriptor = [0; hidapi::MAX_REPORT_DESCRIPTOR_SIZE];
+    let size = device.get_report_descriptor(&mut descriptor).map_err(|_| {
+        ProtocolError::Invalid(
+            "The operating system cannot read this collection's HID report descriptor.",
+        )
+    })?;
+    if size == descriptor.len() {
+        return Err(ProtocolError::Invalid(
+            "The HID report descriptor is too large to verify safely.",
+        ));
+    }
+    let reports = ReportSupport::parse(&descriptor[..size])?;
+    let mut session = Session {
+        device,
+        reports,
+        allow_zero_index: matches!(target.meta.bus, BusType::Bluetooth),
+        deadline: Instant::now() + OPERATION_TIMEOUT,
+    };
+    run(&mut session)
 }
 
 fn path_id(path: &[u8]) -> String {
@@ -142,16 +307,6 @@ fn prefer_valid_collection<'a, T: 'a>(
             .chain(candidates)
             .find(|item| valid(item))
             .unwrap_or(first),
-    )
-}
-
-fn validate_target(info: &DeviceInfo) -> Result<(), ProtocolError> {
-    validate_target_metadata(
-        info.vendor_id(),
-        info.product_id(),
-        info.usage_page(),
-        info.usage(),
-        info.bus_type(),
     )
 }
 
@@ -648,7 +803,100 @@ impl BatteryStatus {
 
 pub fn battery_status(device_id: &str) -> Result<BatteryStatus, String> {
     let device_id = device_id.to_owned();
-    crate::hid_thread::run(move || battery_status_now(&device_id))?
+    let status = crate::hid_thread::run(move || battery_status_now(&device_id))??;
+    record_battery(&READINGS, &status, crate::model::now());
+    Ok(status)
+}
+
+/// The last successful battery and Fn readings of a device, with when they were read, so
+/// the Devices page can show them as past readings. Only confirmed device replies are kept.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceReading {
+    pub device_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery: Option<BatteryStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battery_read_at: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyboard: Option<KeyboardSettings>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keyboard_read_at: Option<String>,
+}
+
+type Readings = Mutex<BTreeMap<String, DeviceReading>>;
+static READINGS: Readings = Mutex::new(BTreeMap::new());
+
+fn reading<'a>(
+    map: &'a mut BTreeMap<String, DeviceReading>,
+    device_id: &str,
+) -> &'a mut DeviceReading {
+    map.entry(device_id.to_owned())
+        .or_insert_with(|| DeviceReading {
+            device_id: device_id.to_owned(),
+            ..DeviceReading::default()
+        })
+}
+
+fn record_battery(readings: &Readings, status: &BatteryStatus, at: String) {
+    if !status.supported {
+        // An unavailable reply is shown once in the dialog; the last real level stays.
+        return;
+    }
+    if let Ok(mut map) = readings.lock() {
+        let entry = reading(&mut map, &status.device_id);
+        entry.battery = Some(status.clone());
+        entry.battery_read_at = Some(at);
+    }
+}
+
+fn record_keyboard(
+    readings: &Readings,
+    device_id: &str,
+    result: &Result<KeyboardSettings, String>,
+    change: bool,
+    at: String,
+) {
+    let Ok(mut map) = readings.lock() else {
+        return;
+    };
+    match result {
+        Ok(settings) if settings.supported && settings.fn_inversion.is_some() => {
+            let entry = reading(&mut map, device_id);
+            entry.keyboard = Some(settings.clone());
+            entry.keyboard_read_at = Some(at);
+        }
+        // A failed or unconfirmed change may still have applied, so the old state is no
+        // longer a trustworthy past reading.
+        Err(_) if change => {
+            if let Some(entry) = map.get_mut(device_id) {
+                entry.keyboard = None;
+                entry.keyboard_read_at = None;
+            }
+        }
+        _ => {}
+    }
+    map.retain(|_, entry| entry.battery.is_some() || entry.keyboard.is_some());
+}
+
+/// Drops readings of devices that are no longer in the inventory.
+pub fn retain_readings(devices: &[crate::model::Device]) {
+    retain_present(&READINGS, devices.iter().map(|device| device.id.as_str()));
+}
+
+fn retain_present<'a>(readings: &Readings, present: impl Iterator<Item = &'a str>) {
+    let present: std::collections::BTreeSet<&str> = present.collect();
+    if let Ok(mut map) = readings.lock() {
+        map.retain(|id, _| present.contains(id.as_str()));
+    }
+}
+
+#[tauri::command]
+pub fn get_device_readings() -> Vec<DeviceReading> {
+    READINGS
+        .lock()
+        .map(|map| map.values().cloned().collect())
+        .unwrap_or_default()
 }
 
 fn battery_status_now(device_id: &str) -> Result<BatteryStatus, String> {
@@ -1202,6 +1450,230 @@ mod tests {
         assert!(calls.script.is_empty());
         let mut calls = fake(vec![(5, 0, vec![2], Ok(vec![2, 2, 0]))]);
         assert!(read_inversion(&mut calls, feature).is_err());
+    }
+
+    fn meta(usage_page: u16, usage: u16) -> Meta {
+        Meta {
+            vendor_id: LOGITECH,
+            product_id: 0xb35b,
+            usage_page,
+            usage,
+            bus: BusType::Usb,
+        }
+    }
+    fn target(path: &str, usage_page: u16, usage: u16) -> Target {
+        Target {
+            path: CString::new(path).unwrap(),
+            meta: meta(usage_page, usage),
+        }
+    }
+
+    #[test]
+    fn known_path_opens_without_enumerating() {
+        let enumerations = std::cell::Cell::new(0);
+        let enumerate = || {
+            enumerations.set(enumerations.get() + 1);
+            Ok(vec![target("fresh", 0xff00, 2)])
+        };
+        let opened = resolve(
+            Some(vec![target("known", 0xff00, 2)]),
+            |targets| Some(targets[0].path.clone()),
+            enumerate,
+            |t| Ok(t.path.clone()),
+        );
+        assert_eq!(opened, Ok(Ok(CString::new("known").unwrap())));
+        assert_eq!(enumerations.get(), 0);
+    }
+
+    #[test]
+    fn unknown_id_or_failed_open_enumerates_once() {
+        for known in [None, Some(vec![target("stale", 0xff00, 2)])] {
+            let enumerations = std::cell::Cell::new(0);
+            let opened = resolve(
+                known,
+                |_| None::<CString>,
+                || {
+                    enumerations.set(enumerations.get() + 1);
+                    Ok(vec![target("keyboard", 1, 6), target("fresh", 0xff00, 2)])
+                },
+                |t| Ok(t.path.clone()),
+            );
+            assert_eq!(opened, Ok(Ok(CString::new("fresh").unwrap())));
+            assert_eq!(enumerations.get(), 1);
+        }
+    }
+
+    #[test]
+    fn fresh_enumeration_keeps_presence_and_collection_checks() {
+        let absent = resolve(None, |_| None::<()>, || Ok(vec![]), |_| Ok(()));
+        assert!(absent.unwrap_err().contains("no longer present"));
+        // Only a normal keyboard collection: refused before anything is opened.
+        let opens = std::cell::Cell::new(0);
+        let refused = resolve(
+            None,
+            |_| None::<()>,
+            || Ok(vec![target("keyboard", 1, 6)]),
+            |_| {
+                opens.set(opens.get() + 1);
+                Ok(())
+            },
+        );
+        assert!(matches!(refused, Ok(Err(ProtocolError::Invalid(_)))));
+        assert_eq!(opens.get(), 0);
+        // Open failures are reported, not retried in a loop.
+        let failed = resolve(
+            Some(vec![target("stale", 0xff00, 2)]),
+            |_| None::<()>,
+            || Ok(vec![target("fresh", 0xff00, 2)]),
+            |_| Err(ProtocolError::Invalid("cannot open")),
+        );
+        assert_eq!(failed, Ok(Err(ProtocolError::Invalid("cannot open"))));
+    }
+
+    #[test]
+    fn opened_handle_must_match_the_remembered_collection() {
+        let remembered = meta(0xff00, 2);
+        assert!(opened_matches(remembered, meta(0xff00, 2), true));
+        // Another product now answers on this path.
+        let mut other = meta(0xff00, 2);
+        other.product_id += 1;
+        assert!(!opened_matches(remembered, other, true));
+        assert!(!opened_matches(remembered, other, false));
+        // Another connection type.
+        let mut bluetooth = meta(0xff00, 2);
+        bluetooth.bus = BusType::Bluetooth;
+        assert!(!opened_matches(remembered, bluetooth, true));
+        // Windows reports the opened collection's usage, which must match.
+        assert!(!opened_matches(remembered, meta(1, 6), true));
+        // macOS reports the primary usage of a shared path; the remembered usage decides.
+        assert!(opened_matches(remembered, meta(1, 6), false));
+        // A remembered collection that HID++ must not use never passes.
+        assert!(!opened_matches(meta(1, 6), meta(1, 6), true));
+        let mut receiver = meta(0xff00, 2);
+        receiver.product_id = 0xc548;
+        assert!(!opened_matches(receiver, receiver, true));
+    }
+
+    fn supported_battery(id: &str, percent: u8) -> BatteryStatus {
+        let mut status = BatteryStatus::unavailable(id);
+        status.supported = true;
+        status.percent = Some(percent);
+        status
+    }
+    fn keyboard(id: &str, inverted: bool) -> KeyboardSettings {
+        let mut settings = KeyboardSettings::unavailable(id);
+        settings.supported = true;
+        settings.fn_inversion = Some(inverted);
+        settings
+    }
+
+    #[test]
+    fn only_real_battery_readings_are_kept() {
+        let readings: Readings = Mutex::new(BTreeMap::new());
+        record_battery(&readings, &BatteryStatus::unavailable("a"), "t0".into());
+        assert!(readings.lock().unwrap().is_empty());
+        record_battery(&readings, &supported_battery("a", 64), "t1".into());
+        // A later failed read keeps the last real level and its time.
+        let mut timeout = BatteryStatus::unavailable("a");
+        timeout.reason = Some("asleep".into());
+        record_battery(&readings, &timeout, "t2".into());
+        let map = readings.lock().unwrap();
+        assert_eq!(map["a"].battery.as_ref().unwrap().percent, Some(64));
+        assert_eq!(map["a"].battery_read_at.as_deref(), Some("t1"));
+    }
+
+    #[test]
+    fn fn_reading_is_dropped_when_a_change_may_have_applied() {
+        let readings: Readings = Mutex::new(BTreeMap::new());
+        record_keyboard(
+            &readings,
+            "a",
+            &Ok(keyboard("a", false)),
+            false,
+            "t1".into(),
+        );
+        record_battery(&readings, &supported_battery("a", 50), "t1".into());
+        // A failed read does not touch the last confirmed state.
+        record_keyboard(&readings, "a", &Err("busy".into()), false, "t2".into());
+        assert_eq!(
+            readings.lock().unwrap()["a"]
+                .keyboard
+                .as_ref()
+                .unwrap()
+                .fn_inversion,
+            Some(false)
+        );
+        // An unsupported reply is not a reading.
+        record_keyboard(
+            &readings,
+            "a",
+            &Ok(KeyboardSettings::unavailable("a")),
+            false,
+            "t3".into(),
+        );
+        assert_eq!(
+            readings.lock().unwrap()["a"].keyboard_read_at.as_deref(),
+            Some("t1")
+        );
+        // A confirmed change is the new state.
+        record_keyboard(&readings, "a", &Ok(keyboard("a", true)), true, "t4".into());
+        assert_eq!(
+            readings.lock().unwrap()["a"]
+                .keyboard
+                .as_ref()
+                .unwrap()
+                .fn_inversion,
+            Some(true)
+        );
+        // An unconfirmed change: the state is unknown now, the battery reading stays.
+        record_keyboard(
+            &readings,
+            "a",
+            &Err("unconfirmed".into()),
+            true,
+            "t5".into(),
+        );
+        let map = readings.lock().unwrap();
+        assert!(map["a"].keyboard.is_none() && map["a"].keyboard_read_at.is_none());
+        assert!(map["a"].battery.is_some());
+        drop(map);
+        // With nothing left, the entry goes away.
+        let readings: Readings = Mutex::new(BTreeMap::new());
+        record_keyboard(&readings, "b", &Ok(keyboard("b", true)), false, "t1".into());
+        record_keyboard(
+            &readings,
+            "b",
+            &Err("unconfirmed".into()),
+            true,
+            "t2".into(),
+        );
+        assert!(readings.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn readings_of_unplugged_devices_are_dropped() {
+        let readings: Readings = Mutex::new(BTreeMap::new());
+        record_battery(&readings, &supported_battery("kept", 40), "t1".into());
+        record_battery(&readings, &supported_battery("gone", 90), "t1".into());
+        retain_present(&readings, ["kept", "other"].into_iter());
+        let map = readings.lock().unwrap();
+        assert_eq!(map.keys().collect::<Vec<_>>(), vec!["kept"]);
+    }
+
+    #[test]
+    fn device_reading_serializes_camel_case_with_times() {
+        let readings: Readings = Mutex::new(BTreeMap::new());
+        record_battery(
+            &readings,
+            &supported_battery("abc", 80),
+            "2026-12-14T10:00:00Z".into(),
+        );
+        let reading = readings.lock().unwrap()["abc"].clone();
+        let json = serde_json::to_value(&reading).unwrap();
+        assert_eq!(json["deviceId"], "abc");
+        assert_eq!(json["battery"]["percent"], 80);
+        assert_eq!(json["batteryReadAt"], "2026-12-14T10:00:00Z");
+        assert!(json.get("keyboard").is_none() && json.get("keyboardReadAt").is_none());
     }
 
     #[test]

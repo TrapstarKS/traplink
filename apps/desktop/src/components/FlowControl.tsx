@@ -16,6 +16,8 @@ import { messageFrom, nativeAvailable, nativeCommand, type ConnectedPeer, type D
 import { allowLocally, askPeerForInput, macPermissionPanes, type MacPane, type PeerFeature } from "@/lib/permissions";
 import { maskedGrantRevocations, needsInputGrantDisclosure, revocationNotice } from "@/lib/permission-rules";
 import { singleFlight } from "@/lib/single-flight";
+import { appVisibility } from "@/lib/app-visibility";
+import { visiblePoll } from "@/lib/visible-poll";
 
 export type FlowEdge = "left" | "right" | "top" | "bottom";
 export type FlowMode = "edge" | "ctrl_edge";
@@ -101,8 +103,8 @@ export function FlowControl({ peer, peers, available, clipboardSupported, clipbo
   useEffect(() => {
     mounted.current = true;
     void refresh();
-    const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 1000);
-    return () => { mounted.current = false; revision.current += 1; window.clearInterval(timer); };
+    const stopPoll = visiblePoll(() => void refresh(), 1000, appVisibility);
+    return () => { mounted.current = false; revision.current += 1; stopPoll(); };
   }, [refresh]);
   const armed = !!active;
   useEffect(() => { if (current) setDraft(current); }, [armed, current?.edge, current?.mode, current?.delayMs, current?.blockWhileButton, current?.clipboard]);

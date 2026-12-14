@@ -18,6 +18,10 @@ use crate::screen::win as windows_pointer;
 mod windows_pointer;
 
 const SESSION_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long a receiver may rely on its last permission check while a settings
+/// save holds the settings lock across a disk flush. Every revocation also
+/// ends the receiver, so this only bounds how old that check can get.
+const PERMISSION_GRACE: Duration = Duration::from_millis(250);
 pub const INACTIVE: &str = "Input control is not active.";
 
 #[derive(Default)]
@@ -91,6 +95,8 @@ impl ClickSeries {
 struct Receiver {
     peer: String,
     last_seen: Instant,
+    /// When input permission was last confirmed for this receiver.
+    permitted_at: Instant,
     flow: Option<ReceiverFlow>,
     layout: Option<(Layout, Instant)>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -142,6 +148,47 @@ impl Receiver {
 pub fn enabled(core: &Core, peer: &str) -> Result<(), String> {
     let data = core.data.lock().map_err(|_| "Settings lock unavailable.")?;
     check_permission(&data, peer)
+}
+/// Checks input permission without waiting on a settings save, which holds
+/// the lock across a disk flush. `Ok(false)` means the lock was busy.
+fn permitted_now(core: &Core, peer: &str) -> Result<bool, String> {
+    match core.data.try_lock() {
+        Ok(data) => check_permission(&data, peer).map(|()| true),
+        Err(std::sync::TryLockError::WouldBlock) => Ok(false),
+        Err(std::sync::TryLockError::Poisoned(_)) => Err("Settings lock unavailable.".into()),
+    }
+}
+/// Locks the input state for an event from `peer`. While a save holds the
+/// settings lock, a receiver whose permission was confirmed within
+/// PERMISSION_GRACE keeps serving: a revocation commits only after the save,
+/// and every revocation then ends the receiver under the input lock. An older
+/// confirmation waits for the settings lock as before. Without a receiver
+/// there is nothing to inject, and the caller reports INACTIVE.
+fn lock_receiving<'a>(
+    core: &'a Core,
+    peer: &str,
+    checked: bool,
+) -> Result<std::sync::MutexGuard<'a, InputState>, String> {
+    let mut state = core.input.lock().map_err(|_| "Input lock unavailable.")?;
+    let now = Instant::now();
+    let receiver = state.receiving.as_mut().filter(|r| r.peer == peer);
+    match receiver {
+        Some(receiver) if checked => receiver.permitted_at = now,
+        Some(receiver)
+            if now.saturating_duration_since(receiver.permitted_at) < PERMISSION_GRACE => {}
+        None => {}
+        Some(_) => {
+            // Settings come before input in the lock order, so never wait for
+            // them while holding the input lock.
+            drop(state);
+            enabled(core, peer)?;
+            state = core.input.lock().map_err(|_| "Input lock unavailable.")?;
+            if let Some(receiver) = state.receiving.as_mut().filter(|r| r.peer == peer) {
+                receiver.permitted_at = Instant::now();
+            }
+        }
+    }
+    Ok(state)
 }
 pub(super) fn check_permission(data: &crate::model::Persisted, peer: &str) -> Result<(), String> {
     if !data.settings.input_enabled
@@ -369,6 +416,7 @@ fn start_session(
         let mut receiver = Receiver {
             peer: peer.into(),
             last_seen: Instant::now(),
+            permitted_at: Instant::now(),
             flow,
             layout: None,
             cursor: None,
@@ -489,8 +537,8 @@ pub fn stop_all(core: &Core) -> Option<String> {
 }
 
 pub fn keepalive(core: &Core, peer: &str, session: Option<Uuid>) -> Result<(), String> {
-    enabled(core, peer)?;
-    let mut state = core.input.lock().map_err(|_| "Input lock unavailable.")?;
+    let checked = permitted_now(core, peer)?;
+    let mut state = lock_receiving(core, peer, checked)?;
     let receiver = state
         .receiving
         .as_mut()
@@ -638,13 +686,15 @@ pub fn receive(
     session: Option<Uuid>,
     event: InputEvent,
 ) -> Result<Option<FlowReturnInfo>, String> {
-    enabled(core, peer)?;
+    let checked = permitted_now(core, peer)?;
     let unknown_key =
         matches!(&event, InputEvent::Key { key, .. } if key.len() <= 32 && !known_key(key));
-    if !unknown_key {
+    // A known key needs no second lookup: each one asks the OS for the
+    // foreground keyboard layout.
+    if !matches!(&event, InputEvent::Key { key, .. } if key.len() <= 32) {
         validate(&event)?;
     }
-    let mut state = core.input.lock().map_err(|_| "Input lock unavailable.")?;
+    let mut state = lock_receiving(core, peer, checked)?;
     let receiver = state
         .receiving
         .as_mut()
@@ -883,6 +933,155 @@ mod tests {
             down: true
         })
         .is_ok());
+    }
+
+    /// A core with input allowed for one trusted peer, and that peer's id.
+    #[cfg(windows)]
+    fn allowed_core() -> (tempfile::TempDir, Arc<Core>, String) {
+        use crate::model::{Peer, PeerPermissions, TrustedPeer};
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::for_test(directory.path().to_path_buf(), 48372);
+        let id = Uuid::new_v4().to_string();
+        let mut data = core.data.lock().unwrap();
+        data.settings.input_enabled = true;
+        data.peers.push(TrustedPeer {
+            peer: Peer {
+                flow_clipboard: false,
+                id: id.clone(),
+                name: "Test peer".into(),
+                address: "127.0.0.1:48373".into(),
+                platform: "windows".into(),
+                fingerprint: "test".into(),
+                connected: true,
+                trusted: true,
+                last_seen: None,
+                permissions: PeerPermissions {
+                    files: false,
+                    clipboard: false,
+                    input: true,
+                },
+            },
+            public_key: String::new(),
+        });
+        drop(data);
+        (directory, core, id)
+    }
+
+    /// Holds the settings lock on another thread, as a save does during its
+    /// disk flush, until the returned sender is dropped.
+    #[cfg(windows)]
+    fn hold_settings(
+        core: &Arc<Core>,
+    ) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        let (held, is_held) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let core = core.clone();
+        let saver = std::thread::spawn(move || {
+            let _data = core.data.lock().unwrap();
+            held.send(()).unwrap();
+            let _ = released.recv();
+        });
+        is_held.recv().unwrap();
+        (release, saver)
+    }
+
+    /// Runs `call` on another thread and gives up after `limit`, so a call
+    /// that waits on held settings fails the test instead of hanging it.
+    #[cfg(windows)]
+    fn within<T: Send + 'static>(
+        limit: Duration,
+        call: impl FnOnce() -> T + Send + 'static,
+    ) -> Option<T> {
+        let (done, result) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(call());
+        });
+        result.recv_timeout(limit).ok()
+    }
+
+    #[cfg(windows)]
+    fn confirmed_at(core: &Core, at: Instant) {
+        core.input
+            .lock()
+            .unwrap()
+            .receiving
+            .as_mut()
+            .unwrap()
+            .permitted_at = at;
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_settings_save_does_not_stall_an_allowed_receiver() {
+        let (_directory, core, peer) = allowed_core();
+        start_receiving(&core, &peer).unwrap();
+        let (release, saver) = hold_settings(&core);
+        // Recently confirmed, without depending on how fast this machine is.
+        confirmed_at(&core, Instant::now() + Duration::from_secs(60));
+        let served = within(Duration::from_secs(5), {
+            let (core, peer) = (core.clone(), peer.clone());
+            move || {
+                let kept = keepalive(&core, &peer, None);
+                // A scroll of zero injects nothing but takes the full receive path.
+                let scrolled = receive(&core, &peer, None, InputEvent::Scroll { x: 0, y: 0 });
+                (kept, scrolled.map(|info| info.is_none()))
+            }
+        });
+        // The emergency stop ends the receiver even while settings are busy.
+        stop_all(&core);
+        let stopped = within(Duration::from_secs(5), {
+            let (core, peer) = (core.clone(), peer.clone());
+            move || keepalive(&core, &peer, None)
+        });
+        drop(release);
+        saver.join().unwrap();
+        assert_eq!(served, Some((Ok(()), Ok(true))));
+        assert_eq!(stopped, Some(Err(INACTIVE.into())));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_stale_permission_waits_for_the_save_and_a_revocation_is_seen() {
+        let (_directory, core, peer) = allowed_core();
+        start_receiving(&core, &peer).unwrap();
+        let (release, saver) = hold_settings(&core);
+        confirmed_at(&core, Instant::now() - PERMISSION_GRACE);
+        let waiting = std::thread::spawn({
+            let (core, peer) = (core.clone(), peer.clone());
+            move || keepalive(&core, &peer, None)
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        let waited = !waiting.is_finished();
+        drop(release);
+        saver.join().unwrap();
+        assert!(waited, "an old confirmation must wait for the save");
+        assert_eq!(waiting.join().unwrap(), Ok(()));
+        // Without a busy lock every event sees the current permission.
+        core.data.lock().unwrap().settings.input_enabled = false;
+        assert!(keepalive(&core, &peer, None).is_err());
+        assert!(receive(&core, &peer, None, InputEvent::Scroll { x: 0, y: 0 }).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn without_a_receiver_a_busy_lock_injects_nothing() {
+        let (_directory, core, peer) = allowed_core();
+        let (release, saver) = hold_settings(&core);
+        let answered = within(Duration::from_secs(5), {
+            let (core, peer) = (core.clone(), peer.clone());
+            move || {
+                let move_by = InputEvent::MoveBy { dx: 5, dy: 0 };
+                (
+                    keepalive(&core, &peer, None),
+                    receive(&core, &peer, None, move_by).map(|_| ()),
+                )
+            }
+        });
+        drop(release);
+        saver.join().unwrap();
+        let inactive = || Err(INACTIVE.to_string());
+        assert_eq!(answered, Some((inactive(), inactive())));
+        assert!(core.input.lock().unwrap().receiving.is_none());
     }
 
     #[cfg(any(target_os = "windows", target_os = "macos"))]

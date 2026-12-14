@@ -1,7 +1,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 use crate::{model::Profile, state::Core, storage};
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc, Mutex, MutexGuard, OnceLock, TryLockError,
 };
 
@@ -347,6 +347,11 @@ impl Table {
             .map(|slot| self.slots[slot])
             .unwrap_or(Action::Pass)
     }
+    fn maps_mouse(&self) -> bool {
+        self.slots[KEY_SLOTS..]
+            .iter()
+            .any(|action| *action != Action::Pass)
+    }
     fn overlay(&mut self, profile: &Profile) -> Vec<usize> {
         let mut ignored = vec![];
         for (index, mapping) in profile.mappings.iter().enumerate() {
@@ -373,24 +378,25 @@ pub struct ProfileState {
 struct AppTable {
     app: String,
     table: Arc<Table>,
-    ids: Vec<String>,
+    active: Vec<ActiveProfile>,
 }
 pub struct Compiled {
     default: Arc<Table>,
-    default_ids: Vec<String>,
+    default_active: Vec<ActiveProfile>,
     apps: Vec<AppTable>,
     empty: Arc<Table>,
     pub profiles: Vec<ProfileState>,
 }
 pub struct Resolved {
     pub table: Arc<Table>,
-    pub ids: Vec<String>,
+    /// The profiles behind `table`, named as they were compiled.
+    pub active: Vec<ActiveProfile>,
 }
 impl Compiled {
     pub fn new(profiles: &[Profile]) -> Self {
         let mut states = vec![];
         let mut default = Table::default();
-        let mut default_ids = vec![];
+        let mut default_active = vec![];
         let mut apps: Vec<(String, Vec<&Profile>)> = vec![];
         for profile in profiles {
             if profile.device_id.is_some() {
@@ -405,7 +411,7 @@ impl Compiled {
             match profile.application.as_deref().and_then(normalize_app) {
                 None => {
                     let ignored = default.overlay(profile);
-                    default_ids.push(profile.id.clone());
+                    default_active.push(ActiveProfile::of(profile));
                     states.push(ProfileState {
                         id: profile.id.clone(),
                         applied: true,
@@ -437,18 +443,18 @@ impl Compiled {
                         state.ignored = ignored;
                     }
                 }
-                let mut ids = default_ids.clone();
-                ids.extend(list.iter().map(|p| p.id.clone()));
+                let mut active = default_active.clone();
+                active.extend(list.iter().map(|p| ActiveProfile::of(p)));
                 AppTable {
                     app,
                     table: Arc::new(table),
-                    ids,
+                    active,
                 }
             })
             .collect();
         Self {
             default: Arc::new(default),
-            default_ids,
+            default_active,
             apps,
             empty: Arc::new(Table::default()),
             profiles: states,
@@ -459,19 +465,32 @@ impl Compiled {
         match app.and_then(|app| self.apps.iter().find(|a| a.app == app)) {
             Some(entry) => Resolved {
                 table: entry.table.clone(),
-                ids: entry.ids.clone(),
+                active: entry.active.clone(),
             },
             None => Resolved {
                 table: self.default.clone(),
-                ids: self.default_ids.clone(),
+                active: self.default_active.clone(),
             },
         }
     }
     pub fn paused(&self) -> Resolved {
         Resolved {
             table: self.empty.clone(),
-            ids: vec![],
+            active: vec![],
         }
+    }
+    /// TrapLink's own windows get no remapping, so its key recorder sees
+    /// the original keys.
+    pub(crate) fn for_foreground(&self, foreground: &Foreground) -> Resolved {
+        if foreground.own {
+            self.paused()
+        } else {
+            self.resolve(foreground.exe.as_deref())
+        }
+    }
+    /// Whether any applied profile remaps or disables a mouse button.
+    pub fn needs_mouse(&self) -> bool {
+        self.default.maps_mouse() || self.apps.iter().any(|a| a.table.maps_mouse())
     }
 }
 
@@ -728,6 +747,8 @@ impl Engine {
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static NEEDS_MOUSE: AtomicBool = AtomicBool::new(false);
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 static LAST_FOREGROUND: AtomicUsize = AtomicUsize::new(0);
 static COMPILED: Mutex<Option<Compiled>> = Mutex::new(None);
 static INFO: Mutex<Option<ActiveInfo>> = Mutex::new(None);
@@ -735,8 +756,47 @@ static SIGNAL: OnceLock<tokio::sync::mpsc::UnboundedSender<()>> = OnceLock::new(
 #[derive(Clone, Default)]
 struct ActiveInfo {
     app: Option<String>,
-    ids: Vec<String>,
+    active: Vec<ActiveProfile>,
     paused: bool,
+}
+
+/// Whether remapping is running. One atomic load, safe to poll.
+pub fn running() -> bool {
+    ACTIVE.load(Ordering::Acquire)
+}
+
+/// Whether the applied profiles remap or disable a mouse button. The input
+/// hook thread installs the mouse hook for remapping only while this is
+/// true; with Flow off, keyboard-only remapping never sees a mouse event.
+pub fn needs_mouse() -> bool {
+    NEEDS_MOUSE.load(Ordering::Acquire)
+}
+
+/// What remapping applies right now, without reading settings or profiles.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Activity {
+    pub running: bool,
+    /// TrapLink itself is in the foreground, so nothing is remapped.
+    pub paused: bool,
+    /// Executable name of the foreground app. Never a window title.
+    pub app: Option<String>,
+    pub profiles: Vec<String>,
+    /// Changes each time the profiles are compiled again, so a reader can
+    /// tell that names it kept from earlier may be out of date.
+    pub generation: u64,
+}
+pub fn activity() -> Activity {
+    if !running() {
+        return Activity::default();
+    }
+    let info = lock(&INFO).clone().unwrap_or_default();
+    Activity {
+        running: true,
+        paused: info.paused,
+        app: info.app,
+        profiles: info.active.into_iter().map(|p| p.name).collect(),
+        generation: GENERATION.load(Ordering::Acquire),
+    }
 }
 
 fn engine() -> &'static Mutex<Engine> {
@@ -839,17 +899,13 @@ pub(crate) fn refresh_foreground(force: bool) {
         let Some(compiled) = compiled.as_ref() else {
             return;
         };
-        if foreground.own {
-            compiled.paused()
-        } else {
-            compiled.resolve(foreground.exe.as_deref())
-        }
+        compiled.for_foreground(&foreground)
     };
     let released = lock(engine()).set_table(resolved.table);
     platform::send(released.iter().copied());
     *lock(&INFO) = Some(ActiveInfo {
         app: foreground.exe,
-        ids: resolved.ids,
+        active: resolved.active,
         paused: foreground.own,
     });
 }
@@ -859,15 +915,29 @@ pub fn apply(core: &Core) -> Result<(), String> {
         let data = core.data.lock().map_err(|_| "Settings lock unavailable.")?;
         (data.settings.remap_enabled, data.profiles.clone())
     };
-    *lock(&COMPILED) = Some(Compiled::new(&profiles));
+    let compiled = Compiled::new(&profiles);
+    {
+        // Published together, so concurrent applies cannot leave the mouse
+        // hook decision describing other tables than the installed ones.
+        let mut installed = lock(&COMPILED);
+        NEEDS_MOUSE.store(compiled.needs_mouse(), Ordering::Release);
+        GENERATION.fetch_add(1, Ordering::AcqRel);
+        *installed = Some(compiled);
+    }
     if enabled && supported() {
-        if !ACTIVE.load(Ordering::Acquire) {
+        let hooks = if ACTIVE.load(Ordering::Acquire) {
+            // Adds or drops the mouse hook when mouse mappings came or went.
+            platform::refresh_hooks()
+        } else {
             platform::acquire()?;
             let released = lock(engine()).set_enabled(true);
             platform::send(released.iter().copied());
             ACTIVE.store(true, Ordering::Release);
-        }
+            Ok(())
+        };
+        // Key mappings apply even if the mouse could not be hooked.
         refresh_foreground(true);
+        hooks?;
     } else {
         stop();
     }
@@ -913,6 +983,13 @@ pub fn set_enabled(core: &Core, enabled: bool) -> Result<RemapStatus, String> {
     Ok(status(core))
 }
 
+/// The remapping switch, off the calling thread. The app and the tray both use it.
+pub async fn set_enabled_async(core: Arc<Core>, enabled: bool) -> Result<RemapStatus, String> {
+    tokio::task::spawn_blocking(move || set_enabled(&core, enabled))
+        .await
+        .map_err(|_| "Remapping task failed.".to_string())?
+}
+
 /// Prefix of the warning shown when profile changes could not be applied.
 pub const UPDATE_WARNING: &str = "Remapping could not be updated:";
 /// Prefix of the warning shown when remapping could not start at launch.
@@ -945,11 +1022,19 @@ pub fn init(core: Arc<Core>) {
     }
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActiveProfile {
     pub id: String,
     pub name: String,
+}
+impl ActiveProfile {
+    fn of(profile: &Profile) -> Self {
+        Self {
+            id: profile.id.clone(),
+            name: profile.name.clone(),
+        }
+    }
 }
 #[derive(Clone, Debug, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -964,22 +1049,25 @@ pub struct RemapStatus {
     pub active_profiles: Vec<ActiveProfile>,
     pub profiles: Vec<ProfileState>,
 }
+/// Every profile change recompiles, so the active names are current without
+/// copying the saved profiles here.
 pub fn status(core: &Core) -> RemapStatus {
-    let (enabled, profiles) = core
-        .data
-        .lock()
-        .map(|d| (d.settings.remap_enabled, d.profiles.clone()))
-        .unwrap_or_default();
-    let running = ACTIVE.load(Ordering::Acquire);
+    let running = running();
     let info = if running {
         lock(&INFO).clone().unwrap_or_default()
     } else {
         ActiveInfo::default()
     };
-    let states = lock(&COMPILED)
-        .as_ref()
-        .map(|c| c.profiles.clone())
-        .unwrap_or_else(|| Compiled::new(&profiles).profiles);
+    let compiled = lock(&COMPILED).as_ref().map(|c| c.profiles.clone());
+    let (enabled, states) = {
+        let data = core.data.lock().ok();
+        let enabled = data.as_ref().is_some_and(|d| d.settings.remap_enabled);
+        // Only before the first apply.
+        let states = compiled.unwrap_or_else(|| {
+            Compiled::new(data.as_ref().map_or(&[][..], |d| d.profiles.as_slice())).profiles
+        });
+        (enabled, states)
+    };
     RemapStatus {
         supported: supported(),
         reason: (!supported()).then(|| UNSUPPORTED.into()),
@@ -988,19 +1076,7 @@ pub fn status(core: &Core) -> RemapStatus {
         hook_installed: running && platform::installed(),
         active_app: info.app,
         paused: info.paused,
-        active_profiles: info
-            .ids
-            .iter()
-            .filter_map(|id| {
-                profiles
-                    .iter()
-                    .find(|p| &p.id == id)
-                    .map(|p| ActiveProfile {
-                        id: p.id.clone(),
-                        name: p.name.clone(),
-                    })
-            })
-            .collect(),
+        active_profiles: info.active,
         profiles: states,
     }
 }
@@ -1012,19 +1088,21 @@ pub struct RunningApp {
     pub title: String,
 }
 
+/// Polled by the Profiles page. Runs off the main thread, because other
+/// threads hold the settings lock while they write to disk.
 #[tauri::command]
-pub fn get_remap_status(state: tauri::State<'_, Arc<Core>>) -> RemapStatus {
-    status(state.inner())
+pub async fn get_remap_status(state: tauri::State<'_, Arc<Core>>) -> Result<RemapStatus, String> {
+    let core = state.inner().clone();
+    tokio::task::spawn_blocking(move || status(&core))
+        .await
+        .map_err(|_| "Remapping status is unavailable.".to_string())
 }
 #[tauri::command]
 pub async fn set_remap_enabled(
     enabled: bool,
     state: tauri::State<'_, Arc<Core>>,
 ) -> Result<RemapStatus, String> {
-    let core = state.inner().clone();
-    tokio::task::spawn_blocking(move || set_enabled(&core, enabled))
-        .await
-        .map_err(|_| "Remapping task failed.".to_string())?
+    set_enabled_async(state.inner().clone(), enabled).await
 }
 #[tauri::command]
 pub async fn list_running_apps() -> Result<Vec<RunningApp>, String> {
@@ -1056,6 +1134,9 @@ mod platform {
     }
     pub fn acquire() -> Result<(), String> {
         Err(super::UNSUPPORTED.into())
+    }
+    pub fn refresh_hooks() -> Result<(), String> {
+        Ok(())
     }
     pub fn release() {}
     pub fn installed() -> bool {
@@ -1197,6 +1278,9 @@ pub(crate) mod platform {
     pub fn acquire() -> Result<(), String> {
         crate::flow::hooks::acquire(crate::flow::hooks::USER_REMAP)
     }
+    pub fn refresh_hooks() -> Result<(), String> {
+        crate::flow::hooks::refresh()
+    }
     pub fn release() {
         crate::flow::hooks::release(crate::flow::hooks::USER_REMAP);
     }
@@ -1215,6 +1299,9 @@ pub(crate) mod platform {
     ) {
         super::refresh_foreground(false);
     }
+    /// Includes TrapLink's own windows, so focusing it pauses remapping at
+    /// once instead of on the next 500 ms timer.
+    pub(super) const FOREGROUND_FLAGS: u32 = WINEVENT_OUTOFCONTEXT;
     pub fn install_foreground_hook() -> HWINEVENTHOOK {
         unsafe {
             SetWinEventHook(
@@ -1224,7 +1311,7 @@ pub(crate) mod platform {
                 Some(foreground_proc),
                 0,
                 0,
-                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                FOREGROUND_FLAGS,
             )
         }
     }
@@ -1397,13 +1484,13 @@ mod tests {
             "robloxplayerbeta",
         ] {
             let resolved = compiled.resolve(Some(exe));
-            assert_eq!(resolved.ids, vec![roblox.id.clone()], "{exe}");
+            assert_eq!(resolved.ids(), vec![roblox.id.clone()], "{exe}");
             assert_eq!(
                 resolved.table.get(src("KeyQ")),
                 parse_target("KeyE").unwrap()
             );
         }
-        assert!(compiled.resolve(Some("notepad.exe")).ids.is_empty());
+        assert!(compiled.resolve(Some("notepad.exe")).ids().is_empty());
         assert_eq!(compiled.resolve(None).table.get(src("KeyQ")), Action::Pass);
         let by_path = profile(
             Some(r"C:\Roblox\Versions\version-old\RobloxPlayerBeta.exe"),
@@ -1413,7 +1500,7 @@ mod tests {
         assert_eq!(
             compiled
                 .resolve(Some(r"D:\Roblox\Versions\version-new\RobloxPlayerBeta.exe"))
-                .ids,
+                .ids(),
             vec![by_path.id]
         );
         assert_eq!(normalize_app("  \"Blender\"  ").as_deref(), Some("blender"));
@@ -1428,7 +1515,7 @@ mod tests {
         device.device_id = Some("hid-1".into());
         let compiled = Compiled::new(&[all.clone(), game.clone(), device.clone()]);
         let resolved = compiled.resolve(Some("Game.exe"));
-        assert_eq!(resolved.ids, vec![all.id.clone(), game.id.clone()]);
+        assert_eq!(resolved.ids(), vec![all.id.clone(), game.id.clone()]);
         assert_eq!(resolved.table.get(src("MetaLeft")), Action::Disable);
         assert_eq!(
             resolved.table.get(src("KeyQ")),
@@ -1709,5 +1796,91 @@ mod tests {
             warnings,
             vec!["Cannot listen on LAN port 48372.".to_string()]
         );
+    }
+
+    impl Resolved {
+        fn ids(&self) -> Vec<String> {
+            self.active.iter().map(|p| p.id.clone()).collect()
+        }
+    }
+
+    #[test]
+    fn mouse_hook_is_needed_only_for_mouse_mappings() {
+        let keys = profile(None, &[("KeyQ", "KeyE"), ("CapsLock", "Ctrl")]);
+        assert!(!Compiled::new(std::slice::from_ref(&keys)).needs_mouse());
+        assert!(!Compiled::new(&[]).needs_mouse());
+        let back = profile(None, &[("MouseBack", "Ctrl+C")]);
+        assert!(Compiled::new(&[keys.clone(), back]).needs_mouse());
+        let middle = profile(Some("game.exe"), &[("MouseMiddle", "disabled")]);
+        assert!(Compiled::new(&[keys.clone(), middle]).needs_mouse());
+        // Profiles that are not applied never need the mouse hook.
+        let mut device = profile(None, &[("MouseForward", "KeyA")]);
+        device.device_id = Some("hid-1".into());
+        let unknown = profile(None, &[("MouseBack", "open the menu")]);
+        assert!(!Compiled::new(&[keys, device, unknown]).needs_mouse());
+    }
+
+    #[test]
+    fn own_window_pauses_and_other_apps_resolve() {
+        let all = profile(None, &[("KeyQ", "KeyW")]);
+        let game = profile(Some("game.exe"), &[("KeyQ", "KeyE")]);
+        let compiled = Compiled::new(&[all.clone(), game.clone()]);
+        let own = compiled.for_foreground(&Foreground {
+            exe: None,
+            own: true,
+        });
+        assert_eq!(own.table.get(src("KeyQ")), Action::Pass);
+        assert!(own.active.is_empty());
+        let other = compiled.for_foreground(&Foreground {
+            exe: Some("game.exe".into()),
+            own: false,
+        });
+        assert_eq!(other.table.get(src("KeyQ")), parse_target("KeyE").unwrap());
+        assert_eq!(other.ids(), vec![all.id.clone(), game.id]);
+        let unknown = compiled.for_foreground(&Foreground {
+            exe: None,
+            own: false,
+        });
+        assert_eq!(unknown.ids(), vec![all.id]);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn foreground_hook_reports_traplink_windows_too() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            WINEVENT_INCONTEXT, WINEVENT_SKIPOWNPROCESS,
+        };
+        assert_eq!(platform::FOREGROUND_FLAGS & WINEVENT_SKIPOWNPROCESS, 0);
+        // Out of context: the callback runs on the hook thread, not inside other apps.
+        assert_eq!(platform::FOREGROUND_FLAGS & WINEVENT_INCONTEXT, 0);
+    }
+
+    #[test]
+    fn active_profiles_keep_their_compiled_names() {
+        let mut all = profile(None, &[("KeyQ", "KeyW")]);
+        all.name = "Everywhere".into();
+        let mut game = profile(Some("game.exe"), &[]);
+        game.name = "Game keys".into();
+        let compiled = Compiled::new(&[game.clone(), all.clone()]);
+        let names = |r: Resolved| r.active.into_iter().map(|p| p.name).collect::<Vec<_>>();
+        assert_eq!(
+            names(compiled.resolve(Some("game.exe"))),
+            vec!["Everywhere", "Game keys"]
+        );
+        assert_eq!(
+            names(compiled.resolve(Some("other.exe"))),
+            vec!["Everywhere"]
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_remapping_reports_through_the_cheap_readers() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::for_test(directory.path().to_path_buf(), 48372);
+        let result = set_enabled_async(core.clone(), false).await.unwrap();
+        assert!(!result.enabled && !result.running);
+        assert!(!running() && !needs_mouse());
+        assert_eq!(status(&core).running, running());
+        assert_eq!(activity(), Activity::default());
     }
 }

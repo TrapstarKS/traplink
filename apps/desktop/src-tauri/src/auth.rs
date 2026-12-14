@@ -6,14 +6,24 @@ use crate::{
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use std::{
-    sync::{atomic::Ordering, Arc},
+    sync::{atomic::Ordering, Arc, Mutex},
     time::{Duration, Instant},
 };
+use tokio::sync::Notify;
 
 /// Shown when the server answers 401 to this computer's credential.
 pub const SIGNED_OUT_MESSAGE: &str =
     "This computer's sign-in expired or was revoked. Sign in again.";
 const MAX_ERROR_BODY: usize = 16 * 1024;
+/// Added to the server's polling interval and counted from the moment its answer arrives, so
+/// two checks never reach the server closer together than the interval (that is slow_down).
+const POLL_MARGIN: Duration = Duration::from_millis(250);
+/// Wakes a sign-in check that is waiting for its turn when the login is cancelled or replaced.
+static LOGIN_CHANGED: Notify = Notify::const_new();
+/// Opening the device list reports this computer as in use at most this often.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(5 * 60);
+/// Server, device and time of recent device list loads that included a heartbeat.
+static LAST_HEARTBEAT: Mutex<Vec<(String, String, Instant)>> = Mutex::new(Vec::new());
 
 pub struct PendingLogin {
     id: uuid::Uuid,
@@ -105,10 +115,13 @@ pub async fn start(core: Arc<Core>) -> Result<LoginStart, String> {
         code: code.device_code,
         server,
         expires: Instant::now() + Duration::from_secs(code.expires_in),
-        next_poll: Instant::now() + Duration::from_secs(interval),
+        next_poll: next_poll_after(Instant::now(), interval),
         interval,
         verification_uri: open_url.clone(),
     });
+    drop(pending);
+    // A check still waiting for the previous login ends instead of using this one.
+    LOGIN_CHANGED.notify_waiters();
     Ok(LoginStart {
         verification_uri: open_url,
         user_code: code.user_code,
@@ -117,36 +130,104 @@ pub async fn start(core: Arc<Core>) -> Result<LoginStart, String> {
     })
 }
 
-pub async fn poll(core: Arc<Core>) -> Result<LoginPoll, String> {
-    let _gate = core.auth_gate.lock().await;
-    let (id, server, code) = {
-        let mut pending = core
-            .pending_login
-            .lock()
-            .map_err(|_| "Account lock unavailable.")?;
-        let Some(login) = pending.as_mut() else {
-            return Err("Start a login request first.".into());
+fn next_poll_after(answered: Instant, interval: u64) -> Instant {
+    answered + Duration::from_secs(interval) + POLL_MARGIN
+}
+
+enum Slot {
+    /// Check now with this login's device code.
+    Send {
+        id: uuid::Uuid,
+        server: String,
+        code: String,
+    },
+    /// The server allows the next check at this instant.
+    Wait(Instant),
+    /// The login ended or was replaced.
+    Done(LoginPoll),
+}
+
+/// Takes the next check for the pending login when the server allows one now. `expected` is
+/// the login this poll started with, so a replaced login ends the poll instead.
+fn next_slot(core: &Core, expected: &mut Option<uuid::Uuid>) -> Result<Slot, String> {
+    let mut pending = core
+        .pending_login
+        .lock()
+        .map_err(|_| "Account lock unavailable.")?;
+    let Some(login) = pending.as_mut() else {
+        return match expected {
+            Some(_) => Ok(Slot::Done(cancelled_poll())),
+            None => Err("Start a login request first.".into()),
         };
-        if Instant::now() >= login.expires {
-            *pending = None;
-            return Ok(LoginPoll {
-                status: "expired".into(),
-                account: None,
-            });
+    };
+    if expected.is_some_and(|id| id != login.id) {
+        return Ok(Slot::Done(cancelled_poll()));
+    }
+    *expected = Some(login.id);
+    let now = Instant::now();
+    if now >= login.expires {
+        *pending = None;
+        return Ok(Slot::Done(LoginPoll {
+            status: "expired".into(),
+            account: None,
+        }));
+    }
+    if now < login.next_poll {
+        return Ok(Slot::Wait(login.next_poll.min(login.expires)));
+    }
+    // Blocks other checks until this one has its answer and sets the real next time.
+    login.next_poll = next_poll_after(now, login.interval);
+    Ok(Slot::Send {
+        id: login.id,
+        server: login.server.clone(),
+        code: login.code.clone(),
+    })
+}
+
+/// Counts the server interval from now, after the server answered (or the request failed).
+fn reschedule(core: &Core, id: uuid::Uuid, slow_down: bool) -> Result<(), String> {
+    if let Some(login) = core
+        .pending_login
+        .lock()
+        .map_err(|_| "Account lock unavailable.")?
+        .as_mut()
+        .filter(|login| login.id == id)
+    {
+        if slow_down {
+            login.interval = (login.interval + 5).min(60);
         }
-        if Instant::now() < login.next_poll {
-            return Ok(LoginPoll {
-                status: "pending".into(),
-                account: None,
-            });
+        login.next_poll = next_poll_after(Instant::now(), login.interval);
+    }
+    Ok(())
+}
+
+/// Checks the pending login once. When the server's interval has not passed yet, waits for it
+/// first, so the caller can poll again as soon as this returns. Cancelling ends the wait.
+pub async fn poll(core: Arc<Core>) -> Result<LoginPoll, String> {
+    let mut expected = None;
+    let (_gate, id, server, code) = loop {
+        let changed = LOGIN_CHANGED.notified();
+        tokio::pin!(changed);
+        changed.as_mut().enable();
+        let gate = core.auth_gate.lock().await;
+        match next_slot(&core, &mut expected)? {
+            Slot::Send { id, server, code } => break (gate, id, server, code),
+            Slot::Done(result) => return Ok(result),
+            Slot::Wait(until) => {
+                // Wait without auth_gate, so device lists and backups are not blocked.
+                drop(gate);
+                tokio::select! {
+                    _ = tokio::time::sleep_until(until.into()) => {}
+                    _ = changed => {}
+                }
+            }
         }
-        login.next_poll = Instant::now() + Duration::from_secs(login.interval);
-        (login.id, login.server.clone(), login.code.clone())
     };
     let sent = core.client.post(format!("{server}/api/auth/device/token")).json(&serde_json::json!({"grant_type":"urn:ietf:params:oauth:grant-type:device_code","device_code":code,"client_id":"traplink-desktop"})).send().await;
     if !pending_is_current(&core, id)? {
         return Ok(cancelled_poll());
     }
+    reschedule(&core, id, false)?;
     // A dropped connection, a timeout or a proxy error page does not end the login: the
     // device code stays valid until it expires, so the next poll tries again.
     let Ok(response) = sent else {
@@ -176,15 +257,7 @@ pub async fn poll(core: Arc<Core>) -> Result<LoginPoll, String> {
                 account: None,
             }),
             Some("slow_down") => {
-                if let Some(login) = core
-                    .pending_login
-                    .lock()
-                    .map_err(|_| "Account lock unavailable.")?
-                    .as_mut()
-                {
-                    login.interval = (login.interval + 5).min(60);
-                    login.next_poll = Instant::now() + Duration::from_secs(login.interval);
-                }
+                reschedule(&core, id, true)?;
                 Ok(LoginPoll {
                     status: "pending".into(),
                     account: None,
@@ -322,6 +395,7 @@ pub async fn logout(core: Arc<Core>) -> Result<(), String> {
                 response.status().as_u16()
             ));
         }
+        crate::cloud_backup::discard_download_for(&credential.server, &credential.device_id);
     }
     let installation = core
         .data
@@ -351,12 +425,13 @@ pub(crate) fn forget_rejected_credential(core: &Core, token: &str) {
     let Ok(mut account) = core.account.lock() else {
         return;
     };
-    if !account
+    let Some(credential) = account
         .as_ref()
-        .is_some_and(|credential| credential.token == token)
-    {
+        .filter(|credential| credential.token == token)
+    else {
         return;
-    }
+    };
+    crate::cloud_backup::discard_download_for(&credential.server, &credential.device_id);
     if let Err(error) = crate::identity::delete_credential(&installation) {
         core.warning(format!(
             "Cannot remove the expired sign-in from the system keychain: {error}"
@@ -520,19 +595,35 @@ fn reject_unauthorized(
     Ok(())
 }
 
-/// Lists the account's devices. Opening the list also tells the server this computer is in
-/// use, so a revoked or expired credential is noticed here instead of at launch.
-pub async fn list_devices(core: Arc<Core>) -> Result<Vec<AccountDevice>, String> {
-    let _gate = core.auth_gate.lock().await;
-    let credential = signed_in_credential(&core)?;
-    let heartbeat = core
-        .client
-        .post(format!("{}/api/v1/devices/heartbeat", credential.server))
-        .bearer_auth(&credential.token)
-        .send()
-        .await
-        .map_err(|_| OFFLINE_MESSAGE)?;
-    reject_unauthorized(&core, &credential, heartbeat.status())?;
+fn heartbeat_due(credential: &Credential) -> bool {
+    let Ok(mut marks) = LAST_HEARTBEAT.lock() else {
+        return true;
+    };
+    marks.retain(|(_, _, at)| at.elapsed() < HEARTBEAT_EVERY);
+    !marks
+        .iter()
+        .any(|(server, device, _)| *server == credential.server && *device == credential.device_id)
+}
+
+fn mark_heartbeat(credential: &Credential) {
+    if let Ok(mut marks) = LAST_HEARTBEAT.lock() {
+        marks.retain(|(server, device, _)| {
+            *server != credential.server || *device != credential.device_id
+        });
+        marks.push((
+            credential.server.clone(),
+            credential.device_id.clone(),
+            Instant::now(),
+        ));
+    }
+}
+
+/// Reads the account's device list with `credential`. Call with `auth_gate` held. The list
+/// request checks the credential, so an exact 401 here signs this computer out.
+pub(crate) async fn fetch_devices(
+    core: &Core,
+    credential: &Credential,
+) -> Result<Vec<AccountDevice>, String> {
     let response = core
         .client
         .get(format!("{}/api/v1/devices", credential.server))
@@ -540,7 +631,7 @@ pub async fn list_devices(core: Arc<Core>) -> Result<Vec<AccountDevice>, String>
         .send()
         .await
         .map_err(|_| OFFLINE_MESSAGE)?;
-    reject_unauthorized(&core, &credential, response.status())?;
+    reject_unauthorized(core, credential, response.status())?;
     if !response.status().is_success() {
         return Err(format!(
             "Cannot load this account's devices (HTTP {}).",
@@ -551,6 +642,44 @@ pub async fn list_devices(core: Arc<Core>) -> Result<Vec<AccountDevice>, String>
         .await
         .ok_or(INVALID_DEVICE_LIST)?;
     parse_device_list(&body)
+}
+
+/// The name of one of the account's devices, or None when the list cannot be read or no
+/// longer has it. Call with `auth_gate` held.
+pub(crate) async fn device_name(core: &Core, id: &uuid::Uuid) -> Option<String> {
+    let credential = signed_in_credential(core).ok()?;
+    let id = id.to_string();
+    fetch_devices(core, &credential)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|device| device.id == id)
+        .map(|device| device.name)
+}
+
+/// Lists the account's devices. Opening the list also tells the server this computer is in
+/// use, at most every `HEARTBEAT_EVERY`, so reloading the list costs one request. A revoked or
+/// expired credential is noticed here instead of at launch, because the list checks it too.
+pub async fn list_devices(core: Arc<Core>) -> Result<Vec<AccountDevice>, String> {
+    let _gate = core.auth_gate.lock().await;
+    let credential = signed_in_credential(&core)?;
+    let mut reported = false;
+    if heartbeat_due(&credential) {
+        let heartbeat = core
+            .client
+            .post(format!("{}/api/v1/devices/heartbeat", credential.server))
+            .bearer_auth(&credential.token)
+            .send()
+            .await
+            .map_err(|_| OFFLINE_MESSAGE)?;
+        reject_unauthorized(&core, &credential, heartbeat.status())?;
+        reported = heartbeat.status().is_success();
+    }
+    let devices = fetch_devices(&core, &credential).await?;
+    if reported {
+        mark_heartbeat(&credential);
+    }
+    Ok(devices)
 }
 
 /// Revokes one of the account's devices. Revoking this computer signs it out and returns
@@ -596,6 +725,9 @@ pub async fn cancel(core: Arc<Core>) -> Result<(), String> {
         .map_err(|_| "Account lock unavailable.")?;
     core.auth_epoch.fetch_add(1, Ordering::SeqCst);
     *pending = None;
+    drop(pending);
+    // A check waiting for its turn ends now instead of after the server interval.
+    LOGIN_CHANGED.notify_waiters();
     Ok(())
 }
 
@@ -707,6 +839,135 @@ mod tests {
                 .interval,
             10
         );
+    }
+
+    #[tokio::test]
+    async fn slow_down_answer_counts_the_longer_interval_from_the_answer() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::for_test(directory.path().to_path_buf(), 48372);
+        let stub = test_http::serve(vec![test_http::response(
+            "400 Bad Request",
+            r#"{"error":"slow_down"}"#,
+        )])
+        .await;
+        pending_for(&core, &stub.base);
+        assert_eq!(poll_once(&core).await.unwrap().status, "pending");
+        let arrived = stub.arrivals.lock().unwrap()[0];
+        let pending = core.pending_login.lock().unwrap();
+        let login = pending.as_ref().unwrap();
+        assert_eq!(login.interval, 10);
+        assert!(login.next_poll >= arrived + Duration::from_secs(10) + POLL_MARGIN);
+    }
+
+    fn set_turn(core: &Core, interval: u64, next_poll: Instant) {
+        let mut pending = core.pending_login.lock().unwrap();
+        let login = pending.as_mut().unwrap();
+        login.interval = interval;
+        login.next_poll = next_poll;
+    }
+
+    #[tokio::test]
+    async fn poll_waits_for_its_turn_without_holding_auth_gate() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::for_test(directory.path().to_path_buf(), 48372);
+        let stub = test_http::serve(vec![test_http::response(
+            "400 Bad Request",
+            r#"{"error":"authorization_pending"}"#,
+        )])
+        .await;
+        pending_for(&core, &stub.base);
+        let turn = Instant::now() + Duration::from_millis(400);
+        set_turn(&core, 5, turn);
+        let waiting = tokio::spawn(poll(core.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            core.auth_gate.try_lock().is_ok(),
+            "the wait must not hold auth_gate"
+        );
+        assert!(stub.requests.lock().unwrap().is_empty());
+        let result = tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("poll ends after its turn")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status, "pending");
+        let arrived = stub.arrivals.lock().unwrap()[0];
+        assert!(arrived >= turn);
+        let next = core
+            .pending_login
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .next_poll;
+        assert!(next >= arrived + Duration::from_secs(5) + POLL_MARGIN);
+    }
+
+    #[tokio::test]
+    async fn cancel_ends_a_waiting_poll_without_a_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::for_test(directory.path().to_path_buf(), 48372);
+        let stub = test_http::serve(vec![]).await;
+        pending_for(&core, &stub.base);
+        set_turn(&core, 5, Instant::now() + Duration::from_secs(30));
+        let waiting = tokio::spawn(poll(core.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        cancel(core.clone()).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("cancel ends the wait at once")
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status, "denied");
+        assert!(stub.requests.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn overlapping_polls_reach_the_server_one_interval_apart() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::for_test(directory.path().to_path_buf(), 48372);
+        let pending =
+            || test_http::response("400 Bad Request", r#"{"error":"authorization_pending"}"#);
+        let stub = test_http::serve(vec![pending(), pending()]).await;
+        pending_for(&core, &stub.base);
+        // A zero interval leaves only the margin, which keeps this test short.
+        set_turn(&core, 0, Instant::now());
+        let first = tokio::spawn(poll(core.clone()));
+        let second = tokio::spawn(poll(core.clone()));
+        for task in [first, second] {
+            let result = tokio::time::timeout(Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(result.status, "pending");
+        }
+        let arrivals = stub.arrivals.lock().unwrap();
+        assert_eq!(arrivals.len(), 2);
+        let (early, late) = (arrivals[0].min(arrivals[1]), arrivals[0].max(arrivals[1]));
+        assert!(late.duration_since(early) >= POLL_MARGIN);
+    }
+
+    #[tokio::test]
+    async fn a_poll_for_a_replaced_login_ends_without_using_the_new_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::for_test(directory.path().to_path_buf(), 48372);
+        let stub = test_http::serve(vec![]).await;
+        pending_for(&core, &stub.base);
+        set_turn(&core, 5, Instant::now() + Duration::from_secs(30));
+        let waiting = tokio::spawn(poll(core.clone()));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        pending_for(&core, &stub.base);
+        set_turn(&core, 5, Instant::now() + Duration::from_secs(30));
+        LOGIN_CHANGED.notify_waiters();
+        let result = tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result.status, "denied");
+        assert!(core.pending_login.lock().unwrap().is_some());
+        assert!(stub.requests.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -887,6 +1148,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reloading_the_device_list_skips_a_recent_heartbeat() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::for_test(directory.path().to_path_buf(), 48372);
+        let current = uuid::Uuid::new_v4().to_string();
+        let list = serde_json::json!({
+            "devices": [remote_device(&current, "Work PC", "windows", false)],
+            "currentDeviceId": current,
+        })
+        .to_string();
+        let stub = test_http::serve(vec![
+            test_http::response("200 OK", r#"{"lastSeenAt":"2026-02-02T03:04:05.000Z"}"#),
+            test_http::response("200 OK", &list),
+            test_http::response("200 OK", &list),
+            test_http::response(
+                "401 Unauthorized",
+                r#"{"error":"unauthorized","message":"This device must sign in again."}"#,
+            ),
+        ])
+        .await;
+        signed_in(&core, &stub.base);
+        core.account.lock().unwrap().as_mut().unwrap().device_id = current.clone();
+        assert_eq!(list_devices(core.clone()).await.unwrap().len(), 1);
+        assert_eq!(list_devices(core.clone()).await.unwrap().len(), 1);
+        // The list request alone still notices a revoked credential.
+        assert_eq!(
+            list_devices(core.clone()).await.err().unwrap(),
+            SIGNED_OUT_MESSAGE
+        );
+        assert!(core.account.lock().unwrap().is_none());
+        let requests = stub.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        assert!(requests[0].starts_with("POST /api/v1/devices/heartbeat "));
+        assert!(requests[1..]
+            .iter()
+            .all(|request| request.starts_with("GET /api/v1/devices ")));
+    }
+
+    #[tokio::test]
     async fn opening_the_device_list_forgets_a_revoked_credential() {
         let directory = tempfile::tempdir().unwrap();
         let core = Core::for_test(directory.path().to_path_buf(), 48372);
@@ -1019,6 +1318,8 @@ pub(crate) mod test_http {
     pub struct Stub {
         pub base: String,
         pub requests: Arc<Mutex<Vec<String>>>,
+        /// When each connection arrived, in order.
+        pub arrivals: Arc<Mutex<Vec<std::time::Instant>>>,
     }
 
     /// Answers one connection per canned response, in order, recording each raw request.
@@ -1026,19 +1327,26 @@ pub(crate) mod test_http {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let requests = Arc::new(Mutex::new(vec![]));
+        let arrivals = Arc::new(Mutex::new(vec![]));
         let seen = requests.clone();
+        let arrived = arrivals.clone();
         tokio::spawn(async move {
             for response in responses {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     return;
                 };
+                arrived.lock().unwrap().push(std::time::Instant::now());
                 let request = read_request(&mut stream).await;
                 seen.lock().unwrap().push(request);
                 let _ = stream.write_all(response.as_bytes()).await;
                 let _ = stream.shutdown().await;
             }
         });
-        Stub { base, requests }
+        Stub {
+            base,
+            requests,
+            arrivals,
+        }
     }
 
     /// A local address with nothing listening, so connections are refused.

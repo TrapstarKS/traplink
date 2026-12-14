@@ -7,7 +7,10 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicI32, Ordering},
+        Arc,
+    },
     time::{Duration, Instant, SystemTime},
 };
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
@@ -403,6 +406,11 @@ impl Switch {
     }
 }
 
+/// Detects low-level hooks that Windows removed without telling us. Each
+/// timer tick reports whether input the hooks should have seen reached the
+/// system (the cursor moved, or with only the keyboard hook installed, a key
+/// changed state) and how many events the hooks saw. Two such ticks in a row
+/// with no hook events mean the hooks are gone.
 #[derive(Clone, Debug, Default)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct HookHealth {
@@ -413,8 +421,8 @@ pub struct HookHealth {
 pub const REINSTALL_COOLDOWN: Duration = Duration::from_secs(5);
 #[cfg_attr(not(windows), allow(dead_code))]
 impl HookHealth {
-    pub fn observe(&mut self, cursor_moved: bool, events: u32, now: Instant) -> bool {
-        if !cursor_moved || events > 0 {
+    pub fn observe(&mut self, input_seen: bool, events: u32, now: Instant) -> bool {
+        if !input_seen || events > 0 {
             self.suspicious = 0;
             return false;
         }
@@ -513,6 +521,9 @@ pub enum Captured {
         dx: i32,
         dy: i32,
     },
+    /// The hook queued motion in `MOVES` while the controller was idle.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+    MovesPending,
     Emergency,
     Returned {
         peer: String,
@@ -600,6 +611,16 @@ impl CaptureLogic {
     }
     fn alt(&self) -> bool {
         self.keys.held(0x38) || self.keys.held(0x138)
+    }
+    /// Whether a local sample is close enough to an armed edge to switch.
+    /// A sample off the layout always counts: it presses against an edge.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn near_edge(&self, layout: &Layout, point: (i32, i32)) -> bool {
+        layout.clamp(point) != point
+            || self
+                .arms
+                .iter()
+                .any(|arm| layout.distance_from_edge(arm.tracker.config.edge, point) < REARM_PX)
     }
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     pub fn key_held(&self, scan: u32, extended: bool) -> bool {
@@ -1107,36 +1128,117 @@ fn ticker(period: Duration) -> tokio::time::Interval {
     interval
 }
 
+/// Motion the hook captured that the controller has not sent yet. The hook
+/// wakes the controller only for the first delta after a drain. Every access
+/// is SeqCst: the hook adds then sets `wake`, the controller clears `wake`
+/// then drains. With weaker orderings both sides may miss each other's
+/// write (store buffering, seen on ARM) and leave the last motion unsent.
+struct PendingMoves {
+    dx: AtomicI32,
+    dy: AtomicI32,
+    wake: AtomicBool,
+}
+impl PendingMoves {
+    const fn new() -> Self {
+        Self {
+            dx: AtomicI32::new(0),
+            dy: AtomicI32::new(0),
+            wake: AtomicBool::new(false),
+        }
+    }
+    /// Adds a delta. Returns whether the controller must be woken for it.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+    fn push(&self, dx: i32, dy: i32) -> bool {
+        self.dx.fetch_add(dx, Ordering::SeqCst);
+        self.dy.fetch_add(dy, Ordering::SeqCst);
+        !self.wake.swap(true, Ordering::SeqCst)
+    }
+    /// Drains the motion. A delta added after this wakes the controller again.
+    fn take(&self) -> (i32, i32) {
+        self.wake.store(false, Ordering::SeqCst);
+        (
+            self.dx.swap(0, Ordering::SeqCst),
+            self.dy.swap(0, Ordering::SeqCst),
+        )
+    }
+    #[cfg(test)]
+    fn pending(&self) -> (i32, i32) {
+        (
+            self.dx.load(Ordering::SeqCst),
+            self.dy.load(Ordering::SeqCst),
+        )
+    }
+}
+static MOVES: PendingMoves = PendingMoves::new();
+
+/// At most two paced motion flushes leave in any window this long, so on
+/// average one per 500 µs. A 1000 Hz mouse is never held back, even when the
+/// controller handles one report late and the next one early; faster reports
+/// merge, which bounds the packet rate.
+const MOVE_WINDOW: Duration = Duration::from_millis(1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pace {
+    Now,
+    At(tokio::time::Instant),
+    Waiting,
+}
+/// Sends motion as soon as the hook reports it, unless two flushes already
+/// left within `MOVE_WINDOW`. Motion arriving then waits for one timer and
+/// merges.
+#[derive(Default)]
+struct MovePacer {
+    /// The two most recent flushes, older first.
+    recent: [Option<tokio::time::Instant>; 2],
+    waiting: bool,
+}
+impl MovePacer {
+    fn request(&mut self, now: tokio::time::Instant) -> Pace {
+        if self.waiting {
+            return Pace::Waiting;
+        }
+        match self.recent[0].map(|older| older + MOVE_WINDOW) {
+            Some(next) if now < next => {
+                self.waiting = true;
+                Pace::At(next)
+            }
+            _ => Pace::Now,
+        }
+    }
+    fn sent(&mut self, at: tokio::time::Instant) {
+        self.recent = [self.recent[1], Some(at)];
+        self.waiting = false;
+    }
+}
+
 async fn controller(core: Arc<Core>, id: Uuid, mut rx: UnboundedReceiver<Captured>) {
-    let mut flush = ticker(Duration::from_millis(4));
     let mut keepalive = ticker(Duration::from_secs(1));
     let mut health = ticker(Duration::from_millis(250));
     let mut supervisor = Supervisor::new(&core);
+    let mut pacer = MovePacer::default();
+    let paced = tokio::time::sleep(Duration::ZERO);
+    tokio::pin!(paced);
     loop {
-        let active = {
-            let Ok(state) = core.input.lock() else {
-                break;
-            };
-            if !state.flow.controller_is(id) {
-                break;
-            }
-            state
-                .flow
-                .forwarding()
-                .and_then(|peer| state.flow.switch_id().map(|token| (peer.to_owned(), token)))
-        };
+        if !controller_is_current(&core, id) {
+            break;
+        }
         tokio::select! {
             message = rx.recv() => {
                 let Some(message) = message else { break; };
-                if !controller_is_current(&core, id) || !handle_capture(&core, id, &supervisor, message).await {
+                if !controller_is_current(&core, id) {
+                    break;
+                }
+                if matches!(message, Captured::MovesPending | Captured::CaptureStarted) {
+                    match pacer.request(tokio::time::Instant::now()) {
+                        Pace::Now => send_moves(&core, id, &mut pacer).await,
+                        Pace::At(at) => paced.as_mut().reset(at),
+                        Pace::Waiting => {}
+                    }
+                } else if !handle_capture(&core, id, &supervisor, message).await {
                     break;
                 }
             },
-            _ = flush.tick(), if active.is_some() => {
-                if let Some((peer, session)) = active {
-                    flush_moves(&core, &peer, session).await;
-                }
-            }
+            () = &mut paced, if pacer.waiting => send_moves(&core, id, &mut pacer).await,
             _ = keepalive.tick() => {
                 if let Some((peer, session)) = forwarding(&core, id) {
                     if let Err(error) = send(&core, &peer, session, FlowPacket::Keepalive).await {
@@ -1145,9 +1247,21 @@ async fn controller(core: Arc<Core>, id: Uuid, mut rx: UnboundedReceiver<Capture
                 }
             }
             _ = health.tick() => {
+                // Keeps the capture heartbeat fresh while the mouse is idle,
+                // and sends motion whose wake-up was missed.
+                if let Some((peer, session)) = forwarding(&core, id) {
+                    flush_moves(&core, &peer, session).await;
+                }
                 if !supervisor.check(&core, id) { break; }
             }
         }
+    }
+}
+
+async fn send_moves(core: &Core, id: Uuid, pacer: &mut MovePacer) {
+    pacer.sent(tokio::time::Instant::now());
+    if let Some((peer, session)) = forwarding(core, id) {
+        flush_moves(core, &peer, session).await;
     }
 }
 
@@ -1165,7 +1279,11 @@ async fn handle_capture(
             generation,
             at,
         } => begin(core, id, peer, entry, generation, at),
-        Captured::CaptureStarted | Captured::Move { .. } | Captured::Event(_) => {}
+        // The controller loop paces motion; the hook never sends raw moves.
+        Captured::CaptureStarted
+        | Captured::MovesPending
+        | Captured::Move { .. }
+        | Captured::Event(_) => {}
         Captured::Forwarded { session, event } => {
             if let Some((peer, _)) = forwarding(core, id).filter(|(_, token)| *token == session) {
                 if flush_moves(core, &peer, session).await {
@@ -1337,16 +1455,24 @@ async fn flush_moves(core: &Core, peer: &str, session: Uuid) -> bool {
 struct PeerProbe {
     peer: String,
     connected: bool,
+    remote_closed: bool,
     permitted: Result<(), String>,
     address: Option<String>,
 }
+impl PeerProbe {
+    /// Whether this peer is due a reconnect, the only use of local addresses.
+    fn reconnects(&self) -> bool {
+        !self.connected && !self.remote_closed && self.permitted.is_ok() && self.address.is_some()
+    }
+}
+
+type LocalAddresses = Arc<Vec<std::net::Ipv4Addr>>;
 
 struct Supervisor {
     backoff: link::Backoff,
     last_tick: Instant,
     last_wall: SystemTime,
-    addresses: Vec<String>,
-    addresses_at: Instant,
+    addresses: LocalAddresses,
 }
 impl Supervisor {
     fn new(core: &Core) -> Self {
@@ -1354,8 +1480,7 @@ impl Supervisor {
             backoff: link::Backoff::default(),
             last_tick: Instant::now(),
             last_wall: SystemTime::now(),
-            addresses: core.addresses(),
-            addresses_at: Instant::now(),
+            addresses: core.local_ipv4.get(),
         }
     }
 
@@ -1370,17 +1495,13 @@ impl Supervisor {
         );
         self.last_tick = now;
         self.last_wall = wall;
-        let mut network_changed = false;
-        if now.saturating_duration_since(self.addresses_at) >= Duration::from_secs(2) {
-            let addresses = core.addresses();
-            network_changed = addresses != self.addresses;
-            self.addresses = addresses;
-            self.addresses_at = now;
-        }
-        let peers: Vec<String> = match core.input.lock() {
-            Ok(state) if state.flow.controller_is(controller) => {
-                state.flow.peers.keys().cloned().collect()
-            }
+        let peers: Vec<(String, bool)> = match core.input.lock() {
+            Ok(state) if state.flow.controller_is(controller) => state
+                .flow
+                .peers
+                .keys()
+                .map(|peer| (peer.clone(), state.flow.remote_closed.contains(peer)))
+                .collect(),
             _ => return false,
         };
         let my_id = core
@@ -1390,13 +1511,15 @@ impl Supervisor {
             .unwrap_or_default();
         let probes: Vec<PeerProbe> = peers
             .into_iter()
-            .map(|peer| PeerProbe {
+            .map(|(peer, remote_closed)| PeerProbe {
                 connected: crate::network::is_connected(core, &peer),
+                remote_closed,
                 permitted: crate::input::enabled(core, &peer),
                 address: crate::network::peer_address(core, &peer),
                 peer,
             })
             .collect();
+        let network_changed = self.network_changed(&probes, || core.local_ipv4.get());
         let mut attempts = Vec::new();
         let Ok(mut guard) = core.input.lock() else {
             return false;
@@ -1506,6 +1629,26 @@ impl Supervisor {
             });
         }
         true
+    }
+
+    /// Reads the local addresses only while a peer waits for a reconnect, so
+    /// a connected Flow never touches them. The read is the core's cached
+    /// list, which refreshes itself in the background, so checking it on
+    /// every tick notices a new network about as soon as the cache does.
+    /// The first read after a quiet spell compares with an older list; a
+    /// spurious change only starts that reconnect sooner.
+    fn network_changed(
+        &mut self,
+        probes: &[PeerProbe],
+        read: impl FnOnce() -> LocalAddresses,
+    ) -> bool {
+        if !probes.iter().any(PeerProbe::reconnects) {
+            return false;
+        }
+        let addresses = read();
+        let changed = addresses != self.addresses;
+        self.addresses = addresses;
+        changed
     }
 }
 
@@ -1669,8 +1812,8 @@ async fn complete_start(
             if ok {
                 state.flow.confirm_switch(peer, session, Instant::now());
                 if let Some(controller) = &state.flow.controller {
-                    // The movement timer sleeps while local. Wake it as soon
-                    // as capture takes ownership, including when input is idle.
+                    // Refresh the capture heartbeat at once and send motion
+                    // queued during the handshake, even if input is idle.
                     let _ = controller.tx.send(Captured::CaptureStarted);
                 }
             } else {
@@ -2189,16 +2332,20 @@ pub async fn set_flow(
     )
     .await
 }
+/// Saves on the blocking pool: as a sync command the disk flush would stall the main thread.
 #[tauri::command]
-pub fn remember_flow_clipboard(
+pub async fn remember_flow_clipboard(
     state: tauri::State<'_, Arc<Core>>,
     peer_id: String,
     enabled: bool,
 ) -> Result<(), String> {
-    let mut data = state
-        .data
-        .lock()
-        .map_err(|_| "Settings lock unavailable.")?;
+    let core = state.inner().clone();
+    tokio::task::spawn_blocking(move || save_flow_clipboard(&core, &peer_id, enabled))
+        .await
+        .map_err(|_| "Settings could not be saved.".to_string())?
+}
+fn save_flow_clipboard(core: &Core, peer_id: &str, enabled: bool) -> Result<(), String> {
+    let mut data = core.data.lock().map_err(|_| "Settings lock unavailable.")?;
     let mut updated = data.clone();
     updated
         .peers
@@ -2210,7 +2357,7 @@ pub fn remember_flow_clipboard(
     if let Some(saved) = updated.flow_peers.iter_mut().find(|f| f.peer == peer_id) {
         saved.clipboard = enabled;
     }
-    crate::storage::save(&state.directory, &updated)?;
+    crate::storage::save(&core.directory, &updated)?;
     *data = updated;
     Ok(())
 }
@@ -2235,7 +2382,7 @@ use win as platform;
 mod mac;
 #[cfg(target_os = "windows")]
 pub(crate) mod hooks {
-    pub use super::win::{acquire, installed, release, USER_REMAP};
+    pub use super::win::{acquire, installed, refresh, release, USER_REMAP};
 }
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 mod platform {
@@ -2251,7 +2398,7 @@ mod platform {
         None
     }
     pub fn take_moves() -> (i32, i32) {
-        (0, 0)
+        super::MOVES.take()
     }
     pub fn reinstall() {}
     pub fn capture_status() -> Option<CaptureStatus> {
@@ -2268,7 +2415,7 @@ mod win {
     use crate::screen::{self, Layout};
     use std::{
         sync::{
-            atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering},
+            atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering},
             Mutex, OnceLock,
         },
         time::{Duration, Instant},
@@ -2292,18 +2439,26 @@ mod win {
     static FORWARDING: AtomicBool = AtomicBool::new(false);
     static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
     static EPOCH: OnceLock<Instant> = OnceLock::new();
-    static PENDING_DX: AtomicI32 = AtomicI32::new(0);
-    static PENDING_DY: AtomicI32 = AtomicI32::new(0);
     static EVENTS: AtomicU32 = AtomicU32::new(0);
     static INSTALLED: AtomicBool = AtomicBool::new(false);
     static REINSTALLS: AtomicU32 = AtomicU32::new(0);
     static LAST_REINSTALL_MS: AtomicU64 = AtomicU64::new(0);
     static REASON: AtomicU8 = AtomicU8::new(0);
     static THREAD_ID: AtomicU32 = AtomicU32::new(0);
+    /// Whether the hook thread should hook the mouse. Flow always needs it,
+    /// remapping only while a profile maps a mouse button, so keyboard-only
+    /// remapping leaves every mouse move alone. Written under `RUNNING`.
+    static WANT_MOUSE: AtomicBool = AtomicBool::new(false);
+    /// The caller waiting for the hook thread to add the mouse hook.
+    static MOUSE_ADDED: Mutex<Option<std::sync::mpsc::SyncSender<bool>>> = Mutex::new(None);
+    /// Whether the mouse hook is installed. Written by the hook thread.
+    static MOUSE_HOOKED: AtomicBool = AtomicBool::new(false);
     const REASON_REMOVED: u8 = 1;
     const REASON_REPAIR: u8 = 2;
     pub const REMOVED_DETAIL: &str = "Windows removed the low-level input hooks.";
     const WM_REPAIR: u32 = WM_APP + 1;
+    /// Asks the hook thread to add or remove the mouse hook to match `WANT_MOUSE`.
+    const WM_UPDATE_HOOKS: u32 = WM_APP + 2;
     const TIMER_MS: u32 = 500;
     const LAYOUT_REFRESH: Duration = Duration::from_secs(5);
     const STALE: Duration = Duration::from_secs(2);
@@ -2314,9 +2469,14 @@ mod win {
     pub fn heartbeat() {
         HEARTBEAT.store(now_ms(), Ordering::Relaxed);
     }
+    #[cfg(test)]
+    pub fn heartbeat_age_ms() -> u64 {
+        now_ms().saturating_sub(HEARTBEAT.load(Ordering::Relaxed))
+    }
     static HIRES_TIMER: AtomicBool = AtomicBool::new(false);
     pub fn set_forwarding(value: bool) {
         FORWARDING.store(value, Ordering::SeqCst);
+        // Paced motion from a fast mouse waits for a 1 ms timer step.
         if HIRES_TIMER.swap(value, Ordering::SeqCst) != value {
             unsafe {
                 if value {
@@ -2332,10 +2492,7 @@ mod win {
         guard.as_mut().map(|ctx| f(&mut ctx.logic))
     }
     pub fn take_moves() -> (i32, i32) {
-        (
-            PENDING_DX.swap(0, Ordering::Relaxed),
-            PENDING_DY.swap(0, Ordering::Relaxed),
-        )
+        super::MOVES.take()
     }
     fn send(message: Captured) {
         if let Ok(guard) = CTX.lock() {
@@ -2473,9 +2630,12 @@ mod win {
         let forwarding = release_stale_capture(ctx);
         let HookCtx { logic, tx, layout } = ctx;
         let event = match event {
+            // The verdict for our own injected motion never depends on it.
+            RawEvent::Move { .. } if injected => event,
             RawEvent::Move { x, y, from } if forwarding => {
                 // The actual Windows cursor can drift from the parked point (DPI,
                 // a touchpad or an application warp). Forward only this report's delta.
+                let from = from.or_else(screen::win::cursor);
                 let origin = from.unwrap_or(logic.anchor);
                 RawEvent::Move {
                     x: logic.anchor.0.saturating_add(x.saturating_sub(origin.0)),
@@ -2483,11 +2643,25 @@ mod win {
                     from,
                 }
             }
-            RawEvent::Move { .. } if cursor_captured(layout) => {
-                for arm in &mut logic.arms {
-                    arm.tracker.disarm_until_leave();
+            RawEvent::Move { x, y, from } => {
+                if logic.arms.is_empty() {
+                    return false;
                 }
-                return false;
+                // A confined or hidden cursor only matters where a switch can
+                // happen. begin_forwarding checks it again before a visit.
+                if logic.near_edge(layout, (x, y)) && cursor_captured(layout) {
+                    for arm in &mut logic.arms {
+                        arm.tracker.disarm_until_leave();
+                    }
+                    return false;
+                }
+                // The edge tracker reads the cursor only for an off-layout report.
+                let from = from.or_else(|| {
+                    (layout.clamp((x, y)) != (x, y))
+                        .then(screen::win::cursor)
+                        .flatten()
+                });
+                RawEvent::Move { x, y, from }
             }
             other => other,
         };
@@ -2497,8 +2671,9 @@ mod win {
         let (verdict, output) = logic.handle(event, injected, forwarding, layout, Instant::now());
         match output {
             Some(Captured::Move { dx, dy }) => {
-                PENDING_DX.fetch_add(dx, Ordering::Relaxed);
-                PENDING_DY.fetch_add(dy, Ordering::Relaxed);
+                if super::MOVES.push(dx, dy) {
+                    let _ = tx.send(Captured::MovesPending);
+                }
             }
             Some(Captured::Emergency) => {
                 set_forwarding(false);
@@ -2540,7 +2715,11 @@ mod win {
                 WM_MOUSEMOVE => Some(RawEvent::Move {
                     x: info.pt.x,
                     y: info.pt.y,
-                    from: screen::win::cursor(),
+                    // Forwarding corrects drift from the cursor before this
+                    // report. Local reports read it later, only when needed.
+                    from: (!injected && FORWARDING.load(Ordering::SeqCst))
+                        .then(screen::win::cursor)
+                        .flatten(),
                 }),
                 WM_LBUTTONDOWN | WM_LBUTTONUP => Some(RawEvent::Button {
                     index: 0,
@@ -2650,26 +2829,56 @@ mod win {
     }
 
     struct Hooks {
+        /// Null while only the keyboard hook is wanted.
         mouse: HHOOK,
         keyboard: HHOOK,
     }
-    unsafe fn install() -> Option<Hooks> {
+    impl Hooks {
+        fn has_mouse(&self) -> bool {
+            !self.mouse.is_null()
+        }
+        /// Adds or removes the mouse hook. Returns false if it could not be added.
+        unsafe fn set_mouse(&mut self, wanted: bool) -> bool {
+            if wanted == self.has_mouse() {
+                return true;
+            }
+            if wanted {
+                let module = GetModuleHandleW(std::ptr::null());
+                let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
+                if mouse.is_null() {
+                    return false;
+                }
+                self.mouse = mouse;
+            } else {
+                UnhookWindowsHookEx(self.mouse);
+                self.mouse = std::ptr::null_mut();
+            }
+            MOUSE_HOOKED.store(wanted, Ordering::SeqCst);
+            true
+        }
+    }
+    /// Installs the keyboard hook, and the mouse hook if `mouse`. All or nothing.
+    unsafe fn install(mouse: bool) -> Option<Hooks> {
         let module = GetModuleHandleW(std::ptr::null());
-        let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0);
         let keyboard = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0);
-        if mouse.is_null() || keyboard.is_null() {
-            if !mouse.is_null() {
-                UnhookWindowsHookEx(mouse);
-            }
-            if !keyboard.is_null() {
-                UnhookWindowsHookEx(keyboard);
-            }
+        if keyboard.is_null() {
             return None;
         }
-        Some(Hooks { mouse, keyboard })
+        let mut hooks = Hooks {
+            mouse: std::ptr::null_mut(),
+            keyboard,
+        };
+        if !hooks.set_mouse(mouse) {
+            uninstall(hooks);
+            return None;
+        }
+        Some(hooks)
     }
     unsafe fn uninstall(hooks: Hooks) {
-        UnhookWindowsHookEx(hooks.mouse);
+        if hooks.has_mouse() {
+            UnhookWindowsHookEx(hooks.mouse);
+            MOUSE_HOOKED.store(false, Ordering::SeqCst);
+        }
         UnhookWindowsHookEx(hooks.keyboard);
     }
     unsafe fn reinstall_hooks(hooks: &mut Option<Hooks>, reason: u8) {
@@ -2685,7 +2894,12 @@ mod win {
         if let Some(old) = hooks.take() {
             uninstall(old);
         }
-        match install() {
+        if removed {
+            // The keyboard hook may have missed the release of a key that
+            // remapping holds down, so let go of everything it holds.
+            crate::remap::release_held();
+        }
+        match install(WANT_MOUSE.load(Ordering::SeqCst)) {
             Some(new) => {
                 *hooks = Some(new);
                 INSTALLED.store(true, Ordering::SeqCst);
@@ -2701,6 +2915,10 @@ mod win {
         }
     }
     fn refresh_layout() {
+        // Only Flow reads the layout, and HookThread::start reads a fresh one.
+        if !CTX.lock().is_ok_and(|ctx| ctx.is_some()) {
+            return;
+        }
         if let Some(layout) = current_layout() {
             if let Ok(mut guard) = CTX.lock() {
                 if let Some(ctx) = guard.as_mut() {
@@ -2716,35 +2934,58 @@ mod win {
         users: u8,
         thread_id: u32,
         handle: Option<std::thread::JoinHandle<()>>,
+        /// Whether the hook thread has, or was told to drop, the mouse hook.
+        mouse: bool,
     }
     static RUNNING: Mutex<Running> = Mutex::new(Running {
         users: 0,
         thread_id: 0,
         handle: None,
+        mouse: false,
     });
     fn running() -> std::sync::MutexGuard<'static, Running> {
         RUNNING.lock().unwrap_or_else(|e| e.into_inner())
     }
+    fn mouse_added() -> std::sync::MutexGuard<'static, Option<std::sync::mpsc::SyncSender<bool>>> {
+        MOUSE_ADDED.lock().unwrap_or_else(|e| e.into_inner())
+    }
     pub fn installed() -> bool {
         INSTALLED.load(Ordering::SeqCst)
     }
+    /// Flow always reads the mouse; remapping only for a mouse mapping.
+    fn wants_mouse(users: u8) -> bool {
+        users & USER_FLOW != 0 || (users & USER_REMAP != 0 && crate::remap::needs_mouse())
+    }
+    fn thread_running(running: &Running) -> bool {
+        running.handle.as_ref().is_some_and(|h| !h.is_finished())
+    }
     pub fn acquire(user: u8) -> Result<(), String> {
         let mut running = running();
-        if running.handle.as_ref().is_none_or(|h| h.is_finished()) {
+        let users = running.users | user;
+        let mouse = wants_mouse(users);
+        if thread_running(&running) {
+            set_mouse(&mut running, mouse)?;
+        } else {
             if let Some(old) = running.handle.take() {
                 let _ = old.join();
             }
+            WANT_MOUSE.store(mouse, Ordering::SeqCst);
             let (handle, thread_id) = spawn()?;
             running.handle = Some(handle);
             running.thread_id = thread_id;
+            running.mouse = mouse;
         }
-        running.users |= user;
+        running.users = users;
         Ok(())
     }
     pub fn release(user: u8) {
         let mut running = running();
         running.users &= !user;
         if running.users != 0 {
+            // Only ever drops the mouse hook here, which does not wait.
+            if thread_running(&running) && !wants_mouse(running.users) {
+                let _ = set_mouse(&mut running, false);
+            }
             return;
         }
         if let Some(handle) = running.handle.take() {
@@ -2752,6 +2993,79 @@ mod win {
             let _ = handle.join();
         }
         running.thread_id = 0;
+        running.mouse = false;
+    }
+    /// Adds or drops the mouse hook after remapping's mouse mappings changed.
+    pub fn refresh() -> Result<(), String> {
+        let mut running = running();
+        if !thread_running(&running) {
+            return Ok(());
+        }
+        let mouse = wants_mouse(running.users);
+        set_mouse(&mut running, mouse)
+    }
+    /// Has the hook thread add or drop the mouse hook: a hook belongs to the
+    /// thread that installed it. Dropping is posted without waiting, so a stop
+    /// never blocks on the hook thread. Adding waits for the answer, so the
+    /// caller learns when the mouse cannot be captured.
+    fn set_mouse(running: &mut Running, mouse: bool) -> Result<(), String> {
+        if running.mouse == mouse {
+            return Ok(());
+        }
+        let post = |thread| unsafe { PostThreadMessageW(thread, WM_UPDATE_HOOKS, 0, 0) != 0 };
+        WANT_MOUSE.store(mouse, Ordering::SeqCst);
+        if !mouse {
+            running.mouse = false;
+            post(running.thread_id);
+            return Ok(());
+        }
+        let (done, added) = std::sync::mpsc::sync_channel(1);
+        *mouse_added() = Some(done);
+        let posted = post(running.thread_id);
+        if posted && added.recv_timeout(Duration::from_secs(3)) == Ok(true) {
+            running.mouse = true;
+            return Ok(());
+        }
+        mouse_added().take();
+        // A late answer must not leave a hook nobody asked for.
+        WANT_MOUSE.store(false, Ordering::SeqCst);
+        if posted {
+            post(running.thread_id);
+        }
+        Err("Could not install the global mouse capture.".into())
+    }
+
+    /// Keyboard input that reached the system, read from the async key state.
+    /// Every key passes the keyboard hook before it gets there, and a key the
+    /// hook swallows never does, so a change here while the hook saw nothing
+    /// means Windows removed the hook. Unlike "any input happened", this
+    /// leaves out mouse buttons and the wheel, which no hook sees while only
+    /// the keyboard is hooked.
+    struct KeyActivity {
+        down: [bool; 256],
+    }
+    impl KeyActivity {
+        fn new() -> Self {
+            let mut keys = Self { down: [false; 256] };
+            keys.poll();
+            keys
+        }
+        /// Whether a key was pressed or changed state since the last poll.
+        fn poll(&mut self) -> bool {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+            // 0x01, 0x02 and 0x04-0x06 are mouse buttons.
+            let keys = (0x03..0xFF).filter(|vk| !(0x04..=0x06).contains(vk));
+            let mut seen = false;
+            for vk in keys {
+                let state = unsafe { GetAsyncKeyState(vk as i32) } as u16;
+                let down = state & 0x8000 != 0;
+                // Bit 0 marks a press since the previous read. Another process
+                // reading first can clear it, which only delays detection.
+                seen |= state & 1 != 0 || down != self.down[vk];
+                self.down[vk] = down;
+            }
+            seen
+        }
     }
 
     fn spawn() -> Result<(std::thread::JoinHandle<()>, u32), String> {
@@ -2762,7 +3076,7 @@ mod win {
                 screen::win::dpi_aware();
                 let mut msg: MSG = std::mem::zeroed();
                 PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
-                let mut hooks = install();
+                let mut hooks = install(WANT_MOUSE.load(Ordering::SeqCst));
                 if hooks.is_none() {
                     let _ = ready.send(Err(
                         "Could not install the global mouse and keyboard capture.".to_string(),
@@ -2783,6 +3097,7 @@ mod win {
                 let timer = SetTimer(std::ptr::null_mut(), 0, TIMER_MS, None);
                 let mut health = HookHealth::default();
                 let mut last_cursor = screen::win::cursor();
+                let mut keys = KeyActivity::new();
                 let mut signature = screen::win::signature();
                 let mut layout_at = Instant::now();
                 while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
@@ -2805,8 +3120,16 @@ mod win {
                             let cursor = screen::win::cursor();
                             let moved = cursor.is_some() && cursor != last_cursor;
                             last_cursor = cursor;
+                            let mouse = hooks.as_ref().map_or_else(
+                                || WANT_MOUSE.load(Ordering::SeqCst),
+                                Hooks::has_mouse,
+                            );
+                            // Without the mouse hook, cursor motion says nothing
+                            // about the keyboard hook. Read the keys before the
+                            // count: a key's hook call comes before its state.
+                            let input_seen = if mouse { moved } else { keys.poll() };
                             let events = EVENTS.swap(0, Ordering::Relaxed);
-                            if health.observe(moved, events, now) {
+                            if health.observe(input_seen, events, now) {
                                 reinstall_hooks(&mut hooks, REASON_REMOVED);
                             }
                             crate::remap::refresh_foreground(false);
@@ -2815,6 +3138,27 @@ mod win {
                             refresh_layout();
                             reinstall_hooks(&mut hooks, REASON_REPAIR);
                             health = HookHealth::default();
+                        }
+                        WM_UPDATE_HOOKS => {
+                            let wanted = WANT_MOUSE.load(Ordering::SeqCst);
+                            let added = match hooks.as_mut() {
+                                Some(current) => {
+                                    let had = current.has_mouse();
+                                    let done = current.set_mouse(wanted);
+                                    if current.has_mouse() != had {
+                                        // The health check now watches other input.
+                                        health = HookHealth::default();
+                                        keys.poll();
+                                        EVENTS.store(0, Ordering::Relaxed);
+                                    }
+                                    done
+                                }
+                                // The health check reinstalls missing hooks.
+                                None => false,
+                            };
+                            if let Some(done) = mouse_added().take() {
+                                let _ = done.try_send(added);
+                            }
                         }
                         _ => {
                             DispatchMessageW(&msg);
@@ -2878,6 +3222,50 @@ mod win {
                 *ctx = None;
             }
             release(USER_FLOW);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn mouse_hooked_soon(expected: bool) -> bool {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while MOUSE_HOOKED.load(Ordering::SeqCst) != expected && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            MOUSE_HOOKED.load(Ordering::SeqCst) == expected
+        }
+
+        /// Installs real low-level hooks (they pass every event on) and shares
+        /// the hook thread with any test that arms Flow, so it runs only on
+        /// request, alone: `cargo test the_mouse_hook_follows -- --ignored`.
+        #[test]
+        #[ignore = "installs system-wide input hooks"]
+        fn the_mouse_hook_follows_who_needs_it() {
+            assert!(
+                !crate::remap::needs_mouse(),
+                "no profile maps a mouse button"
+            );
+            acquire(USER_REMAP).unwrap();
+            assert!(installed());
+            assert!(mouse_hooked_soon(false), "keyboard-only remapping");
+            acquire(USER_FLOW).unwrap();
+            assert!(
+                MOUSE_HOOKED.load(Ordering::SeqCst),
+                "Flow waits for the mouse hook"
+            );
+            release(USER_FLOW);
+            assert!(installed());
+            assert!(mouse_hooked_soon(false), "dropped when Flow stops");
+            assert!(refresh().is_ok());
+            acquire(USER_FLOW).unwrap();
+            assert!(MOUSE_HOOKED.load(Ordering::SeqCst));
+            release(USER_REMAP);
+            assert!(MOUSE_HOOKED.load(Ordering::SeqCst), "Flow keeps it");
+            release(USER_FLOW);
+            assert!(!installed());
+            assert!(!MOUSE_HOOKED.load(Ordering::SeqCst));
         }
     }
 }
@@ -3469,7 +3857,14 @@ mod tests {
         );
         assert_eq!(
             logic.handle(key, false, true, s, now),
-            (Verdict::Swallow, None)
+            (
+                Verdict::Swallow,
+                Some(Captured::Event(InputEvent::Key {
+                    key: "KeyA".into(),
+                    down: true
+                }))
+            ),
+            "auto-repeat of a forwarded key reaches the remote"
         );
         assert_eq!(
             logic.handle(
@@ -4656,5 +5051,302 @@ mod tests {
             crossed = crossed.or(step.1);
         }
         assert!(crossed.is_some(), "the real return edge still returns");
+    }
+
+    #[test]
+    fn pending_motion_wakes_once_per_drain() {
+        let moves = PendingMoves::new();
+        assert!(moves.push(3, -1), "the first delta wakes the controller");
+        assert!(!moves.push(2, 4));
+        assert!(!moves.push(-1, 0));
+        assert_eq!(moves.take(), (4, 3));
+        assert_eq!(moves.take(), (0, 0));
+        assert!(moves.push(0, 1), "a delta after a drain wakes it again");
+        assert_eq!(moves.take(), (0, 1));
+    }
+
+    #[test]
+    fn a_consumer_that_drains_only_when_woken_never_strands_motion() {
+        const TOTAL: i64 = 200_000;
+        let moves = Arc::new(PendingMoves::new());
+        let (wake, woken) = std::sync::mpsc::channel::<()>();
+        let hook = {
+            let moves = moves.clone();
+            std::thread::spawn(move || {
+                for _ in 0..TOTAL {
+                    if moves.push(1, -2) {
+                        wake.send(()).unwrap();
+                    }
+                }
+            })
+        };
+        let mut sum = (0i64, 0i64);
+        while sum.0 < TOTAL || sum.1 > -2 * TOTAL {
+            // No final sweep: a lost wake-up leaves motion behind and the
+            // channel disconnects once the hook thread is done.
+            woken
+                .recv_timeout(Duration::from_secs(10))
+                .expect("queued motion never woke the controller");
+            let (dx, dy) = moves.take();
+            sum = (sum.0 + i64::from(dx), sum.1 + i64::from(dy));
+        }
+        hook.join().unwrap();
+        assert_eq!(sum, (TOTAL, -2 * TOTAL));
+        assert_eq!(moves.take(), (0, 0));
+    }
+
+    #[test]
+    fn motion_after_a_pause_leaves_at_once_and_a_fast_mouse_is_paced() {
+        let t0 = tokio::time::Instant::now();
+        let ms = Duration::from_millis(1);
+        let mut pacer = MovePacer::default();
+        assert_eq!(pacer.request(t0), Pace::Now);
+        pacer.sent(t0);
+        let early = t0 + Duration::from_micros(100);
+        assert_eq!(pacer.request(early), Pace::Now, "a second flush may follow");
+        pacer.sent(early);
+        let third = t0 + Duration::from_micros(200);
+        assert_eq!(pacer.request(third), Pace::At(t0 + MOVE_WINDOW));
+        assert_eq!(pacer.request(third), Pace::Waiting, "one timer at a time");
+        pacer.sent(t0 + MOVE_WINDOW);
+
+        // A 1000 Hz mouse whose reports the controller handles late, then early.
+        let mut pacer = MovePacer::default();
+        for at in [0, 1000, 2700, 3000, 4000, 4300, 5000, 6000] {
+            let now = t0 + Duration::from_micros(at);
+            assert_eq!(pacer.request(now), Pace::Now, "held back at {at} µs");
+            pacer.sent(now);
+        }
+        assert_eq!(pacer.request(t0 + 7 * ms), Pace::Now, "never held back");
+
+        // An 8000 Hz mouse for 100 ms, with timers that fire on time.
+        let mut pacer = MovePacer::default();
+        let (mut packets, mut due) = (0u32, None);
+        for report in 0..800u32 {
+            let now = t0 + Duration::from_micros(125) * report;
+            if let Some(at) = due.filter(|at| *at <= now) {
+                pacer.sent(at);
+                packets += 1;
+                due = None;
+            }
+            match pacer.request(now) {
+                Pace::Now => {
+                    pacer.sent(now);
+                    packets += 1;
+                }
+                Pace::At(at) => due = Some(at),
+                Pace::Waiting => {}
+            }
+        }
+        let bound = 2 * (Duration::from_millis(100).as_micros() / MOVE_WINDOW.as_micros()) as u32;
+        assert!(packets <= bound + 1, "{packets} packets");
+        assert!(packets >= bound / 2, "motion still flows: {packets}");
+    }
+
+    fn probe(connected: bool, remote_closed: bool, permitted: bool, address: bool) -> PeerProbe {
+        PeerProbe {
+            peer: "peer".into(),
+            connected,
+            remote_closed,
+            permitted: if permitted {
+                Ok(())
+            } else {
+                Err("denied".into())
+            },
+            address: address.then(|| "192.168.1.9:48372".into()),
+        }
+    }
+
+    #[test]
+    fn local_addresses_are_read_only_while_a_peer_waits_for_a_reconnect() {
+        let mut supervisor = Supervisor {
+            backoff: link::Backoff::default(),
+            last_tick: Instant::now(),
+            last_wall: SystemTime::now(),
+            addresses: Arc::new(vec![std::net::Ipv4Addr::new(192, 168, 1, 2)]),
+        };
+        let reads = std::cell::Cell::new(0);
+        let read = |last: u8| {
+            let reads = &reads;
+            move || {
+                reads.set(reads.get() + 1);
+                Arc::new(vec![std::net::Ipv4Addr::new(10, 0, 0, last)])
+            }
+        };
+        let connected = [
+            probe(true, false, true, true),
+            probe(true, false, true, true),
+        ];
+        for _ in 0..100 {
+            assert!(!supervisor.network_changed(&connected, read(1)));
+        }
+        assert_eq!(reads.get(), 0, "a connected Flow never reads the addresses");
+        for idle in [
+            probe(false, true, true, true),
+            probe(false, false, false, true),
+            probe(false, false, true, false),
+        ] {
+            assert!(!supervisor.network_changed(&[idle], read(1)));
+        }
+        assert_eq!(reads.get(), 0, "no reconnect would use the addresses");
+
+        let waiting = [
+            probe(true, false, true, true),
+            probe(false, false, true, true),
+        ];
+        assert!(supervisor.network_changed(&waiting, read(5)));
+        assert_eq!(reads.get(), 1);
+        assert!(
+            !supervisor.network_changed(&waiting, read(5)),
+            "the same list again"
+        );
+        assert!(
+            supervisor.network_changed(&waiting, read(6)),
+            "the next tick sees a refreshed list"
+        );
+        assert_eq!(reads.get(), 3);
+    }
+
+    #[test]
+    fn the_cursor_capture_check_runs_only_near_an_armed_edge() {
+        let layout = Layout::single(screen());
+        let mut logic = CaptureLogic::default();
+        assert!(!logic.near_edge(&layout, (1919, 540)), "nothing is armed");
+        logic.set_arm("peer", config(FlowEdge::Right, FlowMode::Edge, 0, true));
+        assert!(!logic.near_edge(&layout, (960, 540)));
+        assert!(!logic.near_edge(&layout, (0, 540)), "an unarmed edge");
+        assert!(!logic.near_edge(&layout, (1919 - REARM_PX, 540)));
+        assert!(logic.near_edge(&layout, (1919 - REARM_PX + 1, 540)));
+        assert!(logic.near_edge(&layout, (1919, 540)));
+        assert!(
+            logic.near_edge(&layout, (1925, 540)),
+            "pressing past the edge"
+        );
+        assert!(logic.near_edge(&layout, (500, -3)), "any off-layout report");
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[tokio::test]
+    async fn motion_leaves_on_the_hook_wake_merges_behind_a_slow_link_and_keeps_the_heartbeat() {
+        // MOVES and the heartbeat are process-wide; only this test drives them.
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::for_test(directory.path().to_path_buf(), 48372);
+        let (outgoing, mut packets) = tokio::sync::mpsc::channel(1);
+        let (cancel, _) = tokio::sync::watch::channel(false);
+        let link = Arc::new(Session::new(outgoing, cancel, Uuid::new_v4()));
+        let (tx, rx) = unbounded_channel();
+        let id = Uuid::new_v4();
+        let token = {
+            let mut state = core.input.lock().unwrap();
+            state.flow.controller = Some(Controller {
+                id,
+                tx: tx.clone(),
+                hook: platform::HookThread,
+            });
+            state.sending_to = Some("peer".into());
+            let token = state
+                .flow
+                .begin_switch("peer", FlowEdge::Right, Instant::now(), link.clone())
+                .unwrap();
+            assert!(state.flow.switch.apply(SwitchEvent::Started {
+                peer: "peer".into(),
+                ok: true
+            }));
+            token
+        };
+        MOVES.take();
+        tokio::spawn(controller(core.clone(), id, rx));
+        let hook = |dx, dy| {
+            if MOVES.push(dx, dy) {
+                tx.send(Captured::MovesPending).unwrap();
+            }
+        };
+        fn motion(message: Wire, token: Uuid) -> Option<(i32, i32)> {
+            match message {
+                Wire::Flow {
+                    session,
+                    packet:
+                        FlowPacket::Input {
+                            event: InputEvent::MoveBy { dx, dy },
+                        },
+                } if session == token => Some((dx, dy)),
+                _ => None,
+            }
+        }
+        async fn next(packets: &mut tokio::sync::mpsc::Receiver<crate::network::Outgoing>) -> Wire {
+            tokio::time::timeout(Duration::from_secs(2), packets.recv())
+                .await
+                .expect("nothing was sent")
+                .unwrap()
+                .message
+        }
+        async fn next_motion(
+            packets: &mut tokio::sync::mpsc::Receiver<crate::network::Outgoing>,
+            token: Uuid,
+        ) -> (i32, i32) {
+            for _ in 0..4 {
+                if let Some(delta) = motion(next(packets).await, token) {
+                    return delta;
+                }
+            }
+            panic!("motion was not sent");
+        }
+        let first = next(&mut packets).await;
+        assert!(matches!(
+            first,
+            Wire::Flow {
+                packet: FlowPacket::Keepalive,
+                ..
+            }
+        ));
+        // Let the startup health tick pass; the next one is 250 ms away.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Only yields: the next health tick is far away, so the wake sends this.
+        hook(7, -3);
+        let mut sent = None;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            if let Ok(out) = packets.try_recv() {
+                sent = motion(out.message, token);
+                if sent.is_some() {
+                    break;
+                }
+            }
+        }
+        assert_eq!(sent, Some((7, -3)), "the wake alone sends motion");
+
+        // Fill the link so the next send waits for capacity.
+        link.tx
+            .try_send(crate::network::Outgoing {
+                message: Wire::ControlStop,
+                result: None,
+            })
+            .unwrap();
+        hook(1, 1);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while MOVES.pending() != (0, 0) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the controller took the first move");
+        for _ in 0..50 {
+            hook(1, 1);
+        }
+        assert!(matches!(next(&mut packets).await, Wire::ControlStop));
+        assert_eq!(next_motion(&mut packets, token).await, (1, 1));
+        assert_eq!(
+            next_motion(&mut packets, token).await,
+            (50, 50),
+            "motion queued behind a waiting send leaves as one packet"
+        );
+
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        assert!(
+            platform::heartbeat_age_ms() < 700,
+            "an idle visit keeps its capture heartbeat"
+        );
+        assert_eq!(core.input.lock().unwrap().flow.forwarding(), Some("peer"));
     }
 }

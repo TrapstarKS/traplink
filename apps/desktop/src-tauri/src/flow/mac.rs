@@ -7,7 +7,7 @@ use crate::{
 use std::{
     ffi::c_void,
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, Ordering},
         Mutex, OnceLock,
     },
     thread::JoinHandle,
@@ -33,8 +33,6 @@ static CTX: Mutex<Option<HookCtx>> = Mutex::new(None);
 static FORWARDING: AtomicBool = AtomicBool::new(false);
 static HEARTBEAT: AtomicU64 = AtomicU64::new(0);
 static EPOCH: OnceLock<Instant> = OnceLock::new();
-static PENDING_DX: AtomicI32 = AtomicI32::new(0);
-static PENDING_DY: AtomicI32 = AtomicI32::new(0);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static REINSTALLS: AtomicU32 = AtomicU32::new(0);
@@ -104,6 +102,10 @@ fn now_ms() -> u64 {
 pub fn heartbeat() {
     HEARTBEAT.store(now_ms(), Ordering::Relaxed);
 }
+#[cfg(test)]
+pub fn heartbeat_age_ms() -> u64 {
+    now_ms().saturating_sub(HEARTBEAT.load(Ordering::Relaxed))
+}
 pub fn set_forwarding(value: bool) {
     let mut guard = CTX.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(ctx) = guard.as_mut() {
@@ -130,10 +132,7 @@ pub fn with_logic<R>(f: impl FnOnce(&mut CaptureLogic) -> R) -> Option<R> {
     guard.as_mut().map(|ctx| f(&mut ctx.logic))
 }
 pub fn take_moves() -> (i32, i32) {
-    (
-        PENDING_DX.swap(0, Ordering::Relaxed),
-        PENDING_DY.swap(0, Ordering::Relaxed),
-    )
+    super::MOVES.take()
 }
 fn modifiers_down() -> impl Iterator<Item = u32> {
     keymap::mac_held_modifiers(ffi::modifier_flags()).filter_map(|kvk| {
@@ -244,8 +243,9 @@ fn handle(build: impl FnOnce(&mut HookCtx, bool) -> Result<RawEvent, bool>) -> b
     let (verdict, output) = logic.handle(event, false, forwarding, layout, Instant::now());
     match output {
         Some(Captured::Move { dx, dy }) => {
-            PENDING_DX.fetch_add(dx, Ordering::Relaxed);
-            PENDING_DY.fetch_add(dy, Ordering::Relaxed);
+            if super::MOVES.push(dx, dy) {
+                let _ = tx.send(Captured::MovesPending);
+            }
         }
         Some(Captured::Emergency) => {
             let _ = tx.send(Captured::Emergency);

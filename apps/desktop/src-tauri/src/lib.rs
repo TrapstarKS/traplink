@@ -29,6 +29,17 @@ use tauri_plugin_opener::OpenerExt;
 
 type AppState<'a> = State<'a, Arc<Core>>;
 
+/// Runs work that writes or reads files on the blocking pool. Tauri runs sync commands on the
+/// main thread and async ones on shared runtime workers, and a disk flush stalls either.
+async fn blocking<T: Send + 'static>(
+    failed: &'static str,
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|_| failed.to_string())?
+}
+
 #[tauri::command]
 async fn select_file() -> Result<Option<String>, String> {
     tokio::task::spawn_blocking(|| {
@@ -76,26 +87,6 @@ async fn get_snapshot(
 #[tauri::command]
 fn get_capabilities() -> serde_json::Value {
     serde_json::json!({"hidInventory":true,"logitechConfiguration":true,"profileMappingApplication":remap::supported(),"lanPairing":true,"clipboardSharing":true,"fileSharing":true,"inputSharing":cfg!(any(target_os="windows",target_os="macos")),"flowEdgeSwitching":flow::supported(),"cloudBackups":true,"startOnLogin":cfg!(any(target_os="windows",target_os="macos"))})
-}
-#[tauri::command]
-async fn upload_cloud_backup(
-    id: String,
-    passphrase: String,
-    state: AppState<'_>,
-) -> Result<cloud_backup::CloudBackupMetadata, String> {
-    cloud_backup::save_cloud_backup(state.inner(), &id, passphrase).await
-}
-#[tauri::command]
-async fn download_cloud_backup(passphrase: String, state: AppState<'_>) -> Result<Backup, String> {
-    let mut doc = cloud_backup::fetch_cloud_backup(state.inner(), passphrase).await?;
-    doc.backup.id = uuid::Uuid::new_v4().to_string();
-    doc.backup.created_at = now();
-    doc.backup.profile_count = doc.profiles.len();
-    storage::write_document(
-        &storage::backup_path(&state.directory, &doc.backup.id)?,
-        &doc,
-    )?;
-    Ok(doc.backup)
 }
 #[tauri::command]
 async fn delete_cloud_backup(state: AppState<'_>) -> Result<(), String> {
@@ -219,12 +210,37 @@ async fn update_settings(
     state: AppState<'_>,
 ) -> Result<Snapshot, String> {
     let _gate = state.auth_gate.lock().await;
-    let mut settings = settings;
+    apply_settings(&app, state.inner(), settings, base).await?;
+    let core = state.inner().clone();
+    blocking("Device inventory task failed.", move || core.snapshot()).await
+}
+/// Same as `update_settings`, but returns only the stored settings, for callers that do not
+/// use a new snapshot.
+#[tauri::command]
+async fn save_settings(
+    settings: Settings,
+    base: Option<Settings>,
+    app: tauri::AppHandle,
+    state: AppState<'_>,
+) -> Result<Settings, String> {
+    let _gate = state.auth_gate.lock().await;
+    apply_settings(&app, state.inner(), settings, base).await?;
+    let data = state
+        .data
+        .lock()
+        .map_err(|_| "Settings lock unavailable.")?;
+    Ok(data.settings.clone())
+}
+/// Checks the change, updates autostart and the emergency shortcut, which need the app
+/// handle, then saves. The caller holds `auth_gate`.
+async fn apply_settings(
+    app: &tauri::AppHandle,
+    core: &Arc<Core>,
+    mut settings: Settings,
+    base: Option<Settings>,
+) -> Result<(), String> {
     let merged = {
-        let data = state
-            .data
-            .lock()
-            .map_err(|_| "Settings lock unavailable.")?;
+        let data = core.data.lock().map_err(|_| "Settings lock unavailable.")?;
         // A stored name that predates the shared rule stays usable until the user edits it.
         // An unchanged name from the base snapshot is fine too: the merge keeps the stored one.
         let mut previous = vec![data.settings.device_name.as_str()];
@@ -233,34 +249,47 @@ async fn update_settings(
         resolve_settings(&data.settings, &settings, base.as_ref())
     };
     merged.validate()?;
-    let start_on_login = background::set_autostart(&app, merged.start_on_login)?;
-    ensure_emergency_shortcut(&app, merged.input_enabled)?;
+    let start_on_login = background::set_autostart(app, merged.start_on_login)?;
+    ensure_emergency_shortcut(app, merged.input_enabled)?;
+    save_and_apply_settings(core, settings, base, start_on_login).await
+}
+/// Saves on the blocking pool, then applies what changed.
+async fn save_and_apply_settings(
+    core: &Arc<Core>,
+    settings: Settings,
+    base: Option<Settings>,
+    start_on_login: bool,
+) -> Result<(), String> {
+    let saving = core.clone();
     let SettingsChange {
         port_changed,
         server_changed,
         input_revoked,
         input_turned_on,
-    } = commit_settings(&state, &settings, base.as_ref(), Some(start_on_login))?;
+    } = blocking("Settings could not be saved.", move || {
+        commit_settings(&saving, &settings, base.as_ref(), Some(start_on_login))
+    })
+    .await?;
     if port_changed || input_revoked {
-        release_all_input(&state);
+        release_all_input(core);
     }
     if port_changed || input_revoked || input_turned_on {
-        flow::restore_saved(state.inner());
+        flow::restore_saved(core);
     }
     if port_changed {
-        network::cancel_invite(&state);
-        state.network_changed.notify_one();
+        network::cancel_invite(core);
+        core.network_changed.notify_one();
     }
     if server_changed {
-        *state
+        *core
             .pending_login
             .lock()
             .map_err(|_| "Account lock unavailable.")? = None;
     }
-    state.snapshot()
+    Ok(())
 }
 #[tauri::command]
-fn create_profile(
+async fn create_profile(
     name: String,
     application: Option<String>,
     device_id: Option<String>,
@@ -277,28 +306,36 @@ fn create_profile(
         updated_at: now(),
     };
     profile.validate()?;
-    let mut data = state
-        .data
-        .lock()
-        .map_err(|_| "Settings lock unavailable.")?;
+    let core = state.inner().clone();
+    blocking("Profile could not be saved.", move || {
+        insert_profile(&core, profile)
+    })
+    .await
+}
+fn insert_profile(core: &Core, profile: Profile) -> Result<Profile, String> {
+    let mut data = core.data.lock().map_err(|_| "Settings lock unavailable.")?;
     if data.profiles.len() >= 2000 {
         return Err("Profile limit reached.".into());
     }
     let mut updated = data.clone();
     updated.profiles.push(profile.clone());
-    storage::save(&state.directory, &updated)?;
+    storage::save(&core.directory, &updated)?;
     *data = updated;
     drop(data);
-    reload_remap(&state);
+    reload_remap(core);
     Ok(profile)
 }
 #[tauri::command]
-fn update_profile(mut profile: Profile, state: AppState<'_>) -> Result<Profile, String> {
+async fn update_profile(profile: Profile, state: AppState<'_>) -> Result<Profile, String> {
     profile.validate()?;
-    let mut data = state
-        .data
-        .lock()
-        .map_err(|_| "Settings lock unavailable.")?;
+    let core = state.inner().clone();
+    blocking("Profile could not be saved.", move || {
+        replace_profile(&core, profile)
+    })
+    .await
+}
+fn replace_profile(core: &Core, mut profile: Profile) -> Result<Profile, String> {
+    let mut data = core.data.lock().map_err(|_| "Settings lock unavailable.")?;
     let mut updated = data.clone();
     let saved = updated
         .profiles
@@ -308,27 +345,31 @@ fn update_profile(mut profile: Profile, state: AppState<'_>) -> Result<Profile, 
     profile.created_at = saved.created_at.clone();
     profile.updated_at = now();
     *saved = profile.clone();
-    storage::save(&state.directory, &updated)?;
+    storage::save(&core.directory, &updated)?;
     *data = updated;
     drop(data);
-    reload_remap(&state);
+    reload_remap(core);
     Ok(profile)
 }
 #[tauri::command]
-fn delete_profile(id: String, state: AppState<'_>) -> Result<(), String> {
-    let mut data = state
-        .data
-        .lock()
-        .map_err(|_| "Settings lock unavailable.")?;
+async fn delete_profile(id: String, state: AppState<'_>) -> Result<(), String> {
+    let core = state.inner().clone();
+    blocking("Profile could not be deleted.", move || {
+        remove_profile(&core, &id)
+    })
+    .await
+}
+fn remove_profile(core: &Core, id: &str) -> Result<(), String> {
+    let mut data = core.data.lock().map_err(|_| "Settings lock unavailable.")?;
     let mut updated = data.clone();
     updated.profiles.retain(|p| p.id != id);
     if updated.profiles.len() == data.profiles.len() {
         return Err("Profile not found.".into());
     }
-    storage::save(&state.directory, &updated)?;
+    storage::save(&core.directory, &updated)?;
     *data = updated;
     drop(data);
-    reload_remap(&state);
+    reload_remap(core);
     Ok(())
 }
 fn reload_remap(core: &Core) {
@@ -342,29 +383,38 @@ fn dismiss_warnings(state: AppState<'_>) {
     state.dismiss_warnings();
 }
 #[tauri::command]
-fn create_backup(name: String, state: AppState<'_>) -> Result<Backup, String> {
+async fn create_backup(name: String, state: AppState<'_>) -> Result<Backup, String> {
     if name.trim().is_empty() || name.chars().count() > 80 {
         return Err("Backup name must contain 1–80 characters.".into());
     }
-    let data = state
-        .data
-        .lock()
-        .map_err(|_| "Settings lock unavailable.")?;
-    let backup = Backup {
-        id: uuid::Uuid::new_v4().to_string(),
-        name: name.trim().into(),
-        created_at: now(),
-        profile_count: data.profiles.len(),
+    let core = state.inner().clone();
+    blocking("Backup could not be saved.", move || {
+        write_backup(&core, name.trim())
+    })
+    .await
+}
+/// Copies the settings and profiles under the lock and writes the backup after releasing it.
+fn write_backup(core: &Core, name: &str) -> Result<Backup, String> {
+    let doc = {
+        let data = core.data.lock().map_err(|_| "Settings lock unavailable.")?;
+        storage::BackupDocument {
+            format: "traplink-backup".into(),
+            version: 1,
+            backup: Backup {
+                id: uuid::Uuid::new_v4().to_string(),
+                name: name.into(),
+                created_at: now(),
+                profile_count: data.profiles.len(),
+            },
+            settings: data.settings.clone(),
+            profiles: data.profiles.clone(),
+        }
     };
-    let doc = storage::BackupDocument {
-        format: "traplink-backup".into(),
-        version: 1,
-        backup: backup.clone(),
-        settings: data.settings.clone(),
-        profiles: data.profiles.clone(),
-    };
-    storage::write_document(&storage::backup_path(&state.directory, &backup.id)?, &doc)?;
-    Ok(backup)
+    storage::write_document(
+        &storage::backup_path(&core.directory, &doc.backup.id)?,
+        &doc,
+    )?;
+    Ok(doc.backup)
 }
 fn restore(doc: storage::BackupDocument, core: &Core) -> Result<(), String> {
     doc.validate()?;
@@ -411,20 +461,28 @@ fn delete_backup(id: String, state: AppState<'_>) -> Result<(), String> {
         .map_err(|e| format!("Cannot remove backup: {e}"))
 }
 #[tauri::command]
-fn export_backup(id: String, state: AppState<'_>) -> Result<String, String> {
-    let doc: storage::BackupDocument =
-        storage::read_document(&storage::backup_path(&state.directory, &id)?)?;
-    doc.validate()?;
-    serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+async fn export_backup(id: String, state: AppState<'_>) -> Result<String, String> {
+    let directory = state.directory.clone();
+    blocking("Cannot export backup.", move || {
+        let doc: storage::BackupDocument =
+            storage::read_document(&storage::backup_path(&directory, &id)?)?;
+        doc.validate()?;
+        serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+    })
+    .await
 }
 #[tauri::command]
-fn export_backup_file(id: String, path: String, state: AppState<'_>) -> Result<(), String> {
+async fn export_backup_file(id: String, path: String, state: AppState<'_>) -> Result<(), String> {
     let path = PathBuf::from(path);
     if !path.is_absolute() {
         return Err("Choose an absolute file path.".into());
     }
+    let directory = state.directory.clone();
     // The webview supplies this path, so this legacy command never replaces a file.
-    storage::export_backup(&state.directory, &id, &path, false)
+    blocking("Cannot export backup.", move || {
+        storage::export_backup(&directory, &id, &path, false)
+    })
+    .await
 }
 /// Asks where to save the backup in the native save dialog, then writes it there. The OS
 /// dialog asks before replacing a file, so a confirmed file is replaced atomically. Returns
@@ -436,8 +494,11 @@ async fn save_backup_file(
     state: AppState<'_>,
 ) -> Result<bool, String> {
     let directory = state.directory.clone();
-    storage::read_document::<storage::BackupDocument>(&storage::backup_path(&directory, &id)?)?
-        .validate()?;
+    let path = storage::backup_path(&directory, &id)?;
+    blocking("Cannot export backup.", move || {
+        storage::read_document::<storage::BackupDocument>(&path)?.validate()
+    })
+    .await?;
     let destination = tokio::task::spawn_blocking(move || {
         rfd::FileDialog::new()
             .add_filter("TrapLink backup", &["json"])
@@ -464,8 +525,15 @@ async fn import_backup_file(path: String, state: AppState<'_>) -> Result<(), Str
     .await
 }
 #[tauri::command]
-fn create_pairing_invite(state: AppState<'_>) -> Result<PairingInvite, String> {
-    network::create_invite(&state)
+async fn create_pairing_invite(state: AppState<'_>) -> Result<PairingInvite, String> {
+    let core = state.inner().clone();
+    blocking("Pairing invite failed.", move || {
+        // The invite carries this computer's addresses, so list them now instead of using
+        // the cache, which can lag a network change by a few seconds.
+        core.local_ipv4.refresh();
+        network::create_invite(&core)
+    })
+    .await
 }
 #[tauri::command]
 fn cancel_pairing_invite(state: AppState<'_>) {
@@ -499,54 +567,62 @@ fn disconnect_peer(id: String, state: AppState<'_>) -> Result<(), String> {
     network::disconnect(&state, &id)
 }
 #[tauri::command]
-fn forget_peer(id: String, state: AppState<'_>) -> Result<(), String> {
-    let mut data = state
-        .data
-        .lock()
-        .map_err(|_| "Settings lock unavailable.")?;
+async fn forget_peer(id: String, state: AppState<'_>) -> Result<(), String> {
+    let core = state.inner().clone();
+    blocking("The computer could not be removed.", move || {
+        remove_peer(&core, &id)
+    })
+    .await
+}
+fn remove_peer(core: &Core, id: &str) -> Result<(), String> {
+    let mut data = core.data.lock().map_err(|_| "Settings lock unavailable.")?;
     let mut updated = data.clone();
     updated.peers.retain(|p| p.peer.id != id);
-    updated.forget_flow(&id);
-    storage::save(&state.directory, &updated)?;
+    updated.forget_flow(id);
+    storage::save(&core.directory, &updated)?;
     *data = updated;
     drop(data);
-    network::disconnect(&state, &id)?;
+    network::disconnect(core, id)?;
     Ok(())
 }
 #[tauri::command]
-fn set_peer_permissions(
+async fn set_peer_permissions(
     id: String,
     clipboard: bool,
     files: bool,
     input: Option<bool>,
     state: AppState<'_>,
 ) -> Result<(), String> {
-    let mut data = state
-        .data
-        .lock()
-        .map_err(|_| "Settings lock unavailable.")?;
+    let next = PeerPermissions {
+        clipboard,
+        files,
+        input: input.unwrap_or(false),
+    };
+    let core = state.inner().clone();
+    blocking("Permissions could not be saved.", move || {
+        commit_peer_permissions(&core, &id, next)
+    })
+    .await
+}
+fn commit_peer_permissions(core: &Core, id: &str, next: PeerPermissions) -> Result<(), String> {
+    let mut data = core.data.lock().map_err(|_| "Settings lock unavailable.")?;
     let mut updated = data.clone();
     let peer = updated
         .peers
         .iter_mut()
         .find(|p| p.peer.id == id)
         .ok_or("Unknown peer.")?;
-    let next = PeerPermissions {
-        clipboard,
-        files,
-        input: input.unwrap_or(false),
-    };
     let input_revoked = peer.peer.permissions.input && !next.input;
     peer.peer.permissions = next;
     if input_revoked {
-        updated.forget_flow(&id);
+        updated.forget_flow(id);
     }
-    storage::save(&state.directory, &updated)?;
+    storage::save(&core.directory, &updated)?;
     *data = updated;
     drop(data);
     if input_revoked {
-        let active = input::stop_peer(&state, &id);
-        if let Ok(link) = network::session(&state, &id) {
+        let active = input::stop_peer(core, id);
+        if let Ok(link) = network::session(core, id) {
             link.notify_input_stop(active);
         }
     }
@@ -594,7 +670,7 @@ async fn respond_input_consent(
         return Err("This permission request expired. Ask again from the other computer.".into());
     }
     let result = if allow {
-        grant_input(&app, &state, &peer_id)
+        grant_input(&app, state.inner(), &peer_id).await
     } else {
         Err(consent::DECLINED.to_string())
     };
@@ -674,9 +750,18 @@ fn revoked_input_notice(before: &Persisted, granted: &str, revoked: &[String]) -
         join_names(&names)
     ))
 }
-fn grant_input(app: &tauri::AppHandle, core: &Core, peer_id: &str) -> Result<(), String> {
+/// Registers the emergency shortcut first, then saves on the blocking pool.
+async fn grant_input(
+    app: &tauri::AppHandle,
+    core: &Arc<Core>,
+    peer_id: &str,
+) -> Result<(), String> {
     ensure_emergency_shortcut(app, true)?;
-    commit_input_grant(core, peer_id)
+    let (core, peer_id) = (core.clone(), peer_id.to_string());
+    blocking("Settings could not be saved.", move || {
+        commit_input_grant(&core, &peer_id)
+    })
+    .await
 }
 fn commit_input_grant(core: &Core, peer_id: &str) -> Result<(), String> {
     let mut data = core.data.lock().map_err(|_| "Settings lock unavailable.")?;
@@ -740,8 +825,13 @@ async fn release_flow_control(
     network::release_flow_control(&state, &peer_id, session).await
 }
 #[tauri::command]
-fn emergency_stop(state: AppState<'_>) {
-    emergency_stop_core(&state);
+async fn emergency_stop(state: AppState<'_>) -> Result<(), String> {
+    let core = state.inner().clone();
+    blocking("Emergency stop failed.", move || {
+        emergency_stop_core(&core);
+        Ok(())
+    })
+    .await
 }
 pub(crate) fn emergency_stop_core(core: &Core) {
     stop_all_input(core, true);
@@ -788,9 +878,13 @@ fn stop_all_input(core: &Core, turn_off: bool) {
         if let Ok(mut data) = core.data.lock() {
             data.settings.input_enabled = false;
             let active = input::stop_all(core);
-            let _ = storage::save(&core.directory, &data);
             drop(data);
+            // Peers hear about the stop before the disk write, which can take milliseconds.
             notify_input_stopped(core, active.as_deref());
+            // Saves whatever is current under the lock, so a newer save is never undone.
+            if let Ok(data) = core.data.lock() {
+                let _ = storage::save(&core.directory, &data);
+            }
             return;
         }
     }
@@ -884,6 +978,15 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
             if !background::launched_by_autostart(std::env::args()) {
+                // Lists HID devices while the window loads. The device cache lets one
+                // enumeration run at a time, so the first snapshot waits for this one
+                // instead of starting another. A launch into the tray skips it: by the
+                // time the window opens, the list would be stale anyway.
+                let _ = std::thread::Builder::new()
+                    .name("traplink-device-prewarm".into())
+                    .spawn(|| {
+                        let _ = devices::inventory_cached(false);
+                    });
                 background::show_main(app.handle());
             }
             let directory = app.path().app_data_dir()?;
@@ -947,13 +1050,18 @@ pub fn run() {
             get_snapshot,
             dismiss_warnings,
             get_capabilities,
-            upload_cloud_backup,
-            download_cloud_backup,
             delete_cloud_backup,
+            cloud_backup::check_cloud_backup,
+            cloud_backup::save_cloud_backup_with_progress,
+            cloud_backup::recover_cloud_backup,
+            cloud_backup::discard_cloud_backup_download,
             get_keyboard_settings,
             set_fn_inversion,
             hidpp::get_battery_status,
+            hidpp::get_device_readings,
+            devices::get_devices,
             update_settings,
+            save_settings,
             create_profile,
             update_profile,
             delete_profile,
@@ -1223,6 +1331,7 @@ mod tests {
         );
     }
 
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::{Duration, Instant};
 
     #[tokio::test]
@@ -1259,5 +1368,206 @@ mod tests {
         let _ = job.join().unwrap();
         assert!(matches!(restored, Ok(Ok(()))), "{restored:?}");
         assert!(!core.data.lock().unwrap().settings.input_enabled);
+    }
+
+    /// Replaces settings.json with a folder, so every later save fails.
+    fn break_saves(core: &Core) {
+        let path = core.directory.join("settings.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+    }
+
+    fn saved_input_enabled(core: &Core) -> bool {
+        storage::read_document::<Persisted>(&core.directory.join("settings.json"))
+            .unwrap()
+            .settings
+            .input_enabled
+    }
+
+    /// Counts 10 ms ticks of a task on the same runtime.
+    fn ticker() -> (Arc<AtomicU32>, tokio::task::JoinHandle<()>) {
+        let ticks = Arc::new(AtomicU32::new(0));
+        let counter = ticks.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        (ticks, task)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn saving_commands_run_off_the_async_runtime() {
+        let caller = std::thread::current().id();
+        let (ticks, task) = ticker();
+        let worker = blocking("failed", || {
+            std::thread::sleep(Duration::from_millis(200));
+            Ok(std::thread::current().id())
+        })
+        .await
+        .unwrap();
+        task.abort();
+        assert_ne!(caller, worker);
+        assert!(
+            ticks.load(Ordering::SeqCst) >= 5,
+            "the runtime kept running"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn settings_are_saved_without_blocking_the_async_runtime() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::for_test(directory.path().to_path_buf(), 48372);
+        let base = core.data.lock().unwrap().settings.clone();
+        let mut next = base.clone();
+        next.theme = "light".into();
+        // Another thread holds the settings lock, so the save has to wait for it.
+        let (locked, wait) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn({
+            let core = core.clone();
+            move || {
+                let _data = core.data.lock().unwrap();
+                locked.send(()).unwrap();
+                std::thread::sleep(Duration::from_millis(300));
+            }
+        });
+        wait.recv().unwrap();
+        let (ticks, task) = ticker();
+        save_and_apply_settings(&core, next, Some(base), false)
+            .await
+            .unwrap();
+        task.abort();
+        holder.join().unwrap();
+        assert!(
+            ticks.load(Ordering::SeqCst) >= 5,
+            "the runtime kept running"
+        );
+        assert_eq!(core.data.lock().unwrap().settings.theme, "light");
+        let saved = storage::load(&core.directory, String::new()).unwrap();
+        assert_eq!(saved.settings.theme, "light");
+    }
+
+    #[tokio::test]
+    async fn a_saved_port_change_signals_the_listener_and_a_failed_one_changes_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::for_test(directory.path().to_path_buf(), 48372);
+        let base = core.data.lock().unwrap().settings.clone();
+        let mut next = base.clone();
+        next.port = 50001;
+        save_and_apply_settings(&core, next.clone(), Some(base), false)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), core.network_changed.notified())
+            .await
+            .expect("the listener is told to rebind");
+        let saved = storage::load(&core.directory, String::new()).unwrap();
+        assert_eq!(saved.settings.port, 50001);
+
+        break_saves(&core);
+        let mut again = next.clone();
+        again.port = 50002;
+        assert!(save_and_apply_settings(&core, again, Some(next), false)
+            .await
+            .is_err());
+        assert_eq!(core.data.lock().unwrap().settings.port, 50001);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), core.network_changed.notified())
+                .await
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn commands_that_cannot_save_return_the_error_and_change_nothing() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::for_test(directory.path().to_path_buf(), 48372);
+        core.data.lock().unwrap().peers = vec![peer("a", true)];
+        break_saves(&core);
+        let next = PeerPermissions {
+            clipboard: true,
+            files: true,
+            input: false,
+        };
+        assert!(commit_peer_permissions(&core, "a", next).is_err());
+        let profile = Profile {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "Work".into(),
+            application: None,
+            device_id: None,
+            mappings: vec![],
+            created_at: now(),
+            updated_at: now(),
+        };
+        assert!(insert_profile(&core, profile).is_err());
+        assert!(remove_peer(&core, "a").is_err());
+        let data = core.data.lock().unwrap();
+        assert_eq!(data.peers.len(), 1);
+        let permissions = &data.peers[0].peer.permissions;
+        assert!(permissions.input && !permissions.clipboard && !permissions.files);
+        assert!(data.profiles.is_empty());
+    }
+
+    #[test]
+    fn emergency_stop_tells_peers_before_saving() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::for_test(directory.path().to_path_buf(), 48372);
+        {
+            let mut data = core.data.lock().unwrap();
+            data.settings.input_enabled = true;
+            storage::save(&core.directory, &data).unwrap();
+        }
+        let (tx, mut messages) = tokio::sync::mpsc::channel(4);
+        let (cancel, _cancelled) = tokio::sync::watch::channel(false);
+        let session = network::Session::new(tx, cancel, uuid::Uuid::new_v4());
+        core.sessions
+            .lock()
+            .unwrap()
+            .insert("peer".into(), Arc::new(session));
+        // Holding the sessions lock parks the stop while it tells peers.
+        let telling = core.sessions.lock().unwrap();
+        let stopping = std::thread::spawn({
+            let core = core.clone();
+            move || stop_all_input(&core, true)
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while core.data.lock().unwrap().settings.input_enabled && Instant::now() < deadline {
+            std::thread::yield_now();
+        }
+        assert!(!core.data.lock().unwrap().settings.input_enabled);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            saved_input_enabled(&core),
+            "nothing is written before peers are told"
+        );
+        drop(telling);
+        stopping.join().unwrap();
+        assert!(matches!(
+            messages.try_recv().unwrap().message,
+            network::Wire::EmergencyStop | network::Wire::ControlStop
+        ));
+        assert!(!saved_input_enabled(&core));
+    }
+
+    #[test]
+    fn backups_copy_the_current_settings_and_profiles() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::for_test(directory.path().to_path_buf(), 48372);
+        core.data.lock().unwrap().profiles.push(Profile {
+            id: uuid::Uuid::new_v4().to_string(),
+            name: "Work".into(),
+            application: None,
+            device_id: None,
+            mappings: vec![],
+            created_at: now(),
+            updated_at: now(),
+        });
+        let backup = write_backup(&core, "Desk").unwrap();
+        assert_eq!((backup.name.as_str(), backup.profile_count), ("Desk", 1));
+        let path = storage::backup_path(&core.directory, &backup.id).unwrap();
+        let doc: storage::BackupDocument = storage::read_document(&path).unwrap();
+        doc.validate().unwrap();
+        assert_eq!(doc.profiles.len(), 1);
+        assert_eq!(core.backups.list(&core.directory).len(), 1);
     }
 }

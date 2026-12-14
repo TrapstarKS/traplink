@@ -18,6 +18,9 @@ import type { Intent } from "@/App";
 import { chooseFile, messageFrom, nativeCommand, type ConnectedPeer, type PairingInvite, type Transfer } from "@/lib/bridge";
 import type { Desktop } from "@/lib/use-desktop";
 import { inviteBaseline, inviteState, type InviteBaseline } from "@/lib/pairing";
+import { appVisibility } from "@/lib/app-visibility";
+import { visiblePoll } from "@/lib/visible-poll";
+import { useNow } from "@/lib/use-now";
 import { allowLocally, revokeForPeer, type PeerFeature } from "@/lib/permissions";
 import { InputControl } from "@/components/InputControl";
 import { FlowControl } from "@/components/FlowControl";
@@ -25,6 +28,7 @@ import { FlowControl } from "@/components/FlowControl";
 const transferStatusLabels: Record<string, string> = { complete: "Complete", completed: "Complete", failed: "Failed", transferring: "Transferring", pending: "Pending", sending: "Sending", receiving: "Receiving" };
 
 export function Connections({ desktop, intent, onIntentDone }: { desktop: Desktop; intent?: Intent | null; onIntentDone?: () => void }) {
+  useNow(); // Keeps "2 minutes ago" labels moving while nothing else changes.
   const [pairing, setPairing] = useState(false);
   useEffect(() => { if (intent?.kind === "pair") { setPairing(true); onIntentDone?.(); } }, [intent, onIntentDone]);
   const [selectedPeerId, setSelectedPeerId] = useState<string | null>(null);
@@ -118,8 +122,7 @@ function PairingDialog({ desktop, open, onOpenChange }: { desktop: Desktop; open
   useEffect(() => {
     // Check sooner than the app-wide poll so the inviting computer sees the pairing promptly.
     if (!inviteAvailable || !open) return;
-    const timer = window.setInterval(() => { if (!document.hidden) void refresh(); }, 2000);
-    return () => window.clearInterval(timer);
+    return visiblePoll(() => void refresh(), 2000, appVisibility);
   }, [inviteAvailable, open, refresh]);
   useEffect(() => {
     if (!pairedPeer || !openRef.current) return;

@@ -1,5 +1,5 @@
-import { invoke, isTauri } from "@tauri-apps/api/core";
-import type { Peer, Profile, Snapshot } from "@traplink/shared";
+import { Channel, invoke, isTauri } from "@tauri-apps/api/core";
+import type { Backup, Peer, Profile, Snapshot } from "@traplink/shared";
 
 export type { Backup, Device, KeyMapping, PairingInvite, Platform, Profile, Settings, Snapshot, Transfer } from "@traplink/shared";
 export interface ConnectedPeer extends Peer { flowClipboard?: boolean; permissions?: { clipboard: boolean; files: boolean; input?: boolean } }
@@ -81,6 +81,39 @@ export function listAccountDevices(): Promise<AccountDevice[]> {
 /** Resolves true when the revoked device was this computer, which is then signed out. */
 export function revokeAccountDevice(id: string): Promise<boolean> {
   return nativeCommand<boolean>("revoke_account_device", { id });
+}
+
+export type CloudPhase = "encrypting" | "uploading" | "verifying" | "downloading" | "decrypting" | "saving";
+/** The account's saved copy as the server describes it; null fields were not reported. */
+export interface CloudBackupStatus { updatedAt: string | null; bytes: number | null; fromThisComputer: boolean; savedBy: string | null }
+
+/**
+ * Reads the account's saved copy (null when there is none). With `keep`, the encrypted copy
+ * stays in memory so recovering after a mistyped passphrase does not download it again.
+ */
+export function checkCloudBackup(keep: boolean): Promise<CloudBackupStatus | null> {
+  return nativeCommand<CloudBackupStatus | null>("check_cloud_backup", { keep });
+}
+
+function phaseChannel(onPhase: (phase: CloudPhase) => void): Channel<CloudPhase> {
+  const channel = new Channel<CloudPhase>();
+  channel.onmessage = onPhase;
+  return channel;
+}
+
+export function saveCloudBackup(id: string, passphrase: string, onPhase: (phase: CloudPhase) => void): Promise<{ updatedAt: string; bytes: number }> {
+  if (!nativeAvailable) return nativeCommand("save_cloud_backup_with_progress");
+  return nativeCommand("save_cloud_backup_with_progress", { id, passphrase, progress: phaseChannel(onPhase) });
+}
+
+export function recoverCloudBackup(passphrase: string, onPhase: (phase: CloudPhase) => void): Promise<Backup> {
+  if (!nativeAvailable) return nativeCommand("recover_cloud_backup");
+  return nativeCommand<Backup>("recover_cloud_backup", { passphrase, progress: phaseChannel(onPhase) });
+}
+
+/** Drops the encrypted copy kept by `checkCloudBackup(true)`. */
+export function discardCloudBackupDownload(): Promise<void> {
+  return nativeCommand<void>("discard_cloud_backup_download");
 }
 
 export function messageFrom(error: unknown): string {

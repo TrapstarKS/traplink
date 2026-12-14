@@ -25,8 +25,10 @@ All cloud requests use the HTTPS origin tied to the signed-in device credential,
 
 | Desktop command | Module function | Behavior |
 | --- | --- | --- |
-| `upload_cloud_backup({ id, passphrase })` | `save_cloud_backup` | Encrypt an existing local backup, PUT `/api/v1/backups/latest`, return `{updatedAt, bytes, sha256}`. |
-| `download_cloud_backup({ passphrase })` | `fetch_cloud_backup` | GET `/api/v1/backups/latest`, authenticate and decrypt, return a validated document to the caller. The command saves it under a fresh local backup ID. |
+| `check_cloud_backup({ keep })` | `check` | GET `/api/v1/backups/latest` and describe the saved copy (time, size, which computer saved it), or `null` when there is none. With `keep`, the encrypted copy stays in memory for a recovery. |
+| `save_cloud_backup_with_progress({ id, passphrase, progress })` | `save_reporting` | Encrypt an existing local backup, PUT `/api/v1/backups/latest`, check the confirmation and return `{updatedAt, bytes, sha256}`. Reports each phase on the `progress` channel. |
+| `recover_cloud_backup({ passphrase, progress })` | `recover` | Decrypt the kept copy (or download it), authenticate it and save it under a fresh local backup ID. A wrong passphrase keeps the copy for one more attempt; after a second failure the next attempt downloads it again. |
+| `discard_cloud_backup_download()` | | Forget any kept encrypted copy, for example when the dialog closes. |
 | `delete_cloud_backup()` | `delete_cloud_backup` | DELETE `/api/v1/backups/latest` for the current account only. |
 
 The server holds one opaque encrypted envelope per account and scopes reads, writes and deletion to an active, revocable device credential. The server can still observe account identity, encrypted size, timestamps and request activity. This format does not provide rollback protection against a server returning an older valid envelope. Local exported JSON backups remain ordinary unencrypted files and should be stored accordingly.

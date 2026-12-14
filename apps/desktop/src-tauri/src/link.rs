@@ -2,7 +2,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 pub const SCOPED_FLOW: u32 = 4;
 pub const RICH_CLIPBOARD: u32 = 5;
-pub const PROTOCOL: u32 = RICH_CLIPBOARD;
+/// Copied pictures travel as PNG instead of raw RGBA.
+pub const PNG_CLIPBOARD: u32 = 6;
+pub const PROTOCOL: u32 = PNG_CLIPBOARD;
 pub const PROBING: u32 = 2;
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 pub const TIE_BREAK: Duration = Duration::from_millis(1500);

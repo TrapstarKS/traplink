@@ -18,9 +18,20 @@ pub(crate) enum Content {
 pub(crate) enum Clipboard {
     // Keeping the handle alive also keeps copied text available to Linux clipboard clients.
     Native(Arc<Mutex<Option<SystemClipboard>>>),
-    /// Every format currently offered, like a native clipboard holding text and a picture.
     #[cfg(test)]
-    Memory(Mutex<Vec<Content>>),
+    Memory(Mutex<Memory>),
+}
+
+/// A test clipboard. It holds every format currently offered, like a native
+/// clipboard holding text and a picture.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct Memory {
+    formats: Vec<Content>,
+    /// Counts changes like the system clipboard's sequence number.
+    changes: u64,
+    /// Counts reads, so tests can prove that a read was skipped.
+    reads: usize,
 }
 
 impl Clipboard {
@@ -30,53 +41,76 @@ impl Clipboard {
 
     #[cfg(test)]
     pub(crate) fn in_memory() -> Self {
-        Self::Memory(Mutex::new(Vec::new()))
+        Self::Memory(Mutex::new(Memory::default()))
     }
 
     /// Offers several formats at once, as apps such as spreadsheets do.
     #[cfg(test)]
     pub(crate) fn offer(&self, formats: Vec<Content>) {
-        if let Self::Memory(contents) = self {
-            *contents.lock().unwrap() = formats;
+        if let Self::Memory(memory) = self {
+            let mut memory = memory.lock().unwrap();
+            memory.formats = formats;
+            memory.changes += 1;
         }
     }
 
-    /// Reads the one format TrapLink will send. `rich` peers accept files and
-    /// images, and `text_limit` is the longest text they accept.
+    /// How often the test clipboard was read.
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> usize {
+        match self {
+            Self::Memory(memory) => memory.lock().unwrap().reads,
+            Self::Native(_) => 0,
+        }
+    }
+
+    /// The system's clipboard change counter, where the platform has one. It
+    /// moves whenever any app, TrapLink included, changes the clipboard.
+    pub(crate) fn sequence(&self) -> Option<u64> {
+        match self {
+            Self::Native(_) => native_sequence(),
+            #[cfg(test)]
+            Self::Memory(memory) => memory.lock().ok().map(|memory| memory.changes),
+        }
+    }
+
+    /// `read_with_sequence` without the counter.
+    #[cfg(test)]
     pub(crate) async fn read(
         &self,
         rich: bool,
         text_limit: usize,
     ) -> Result<Option<Content>, String> {
+        self.read_with_sequence(rich, text_limit)
+            .await
+            .map(|(content, _)| content)
+    }
+
+    /// Reads the one format TrapLink will send, plus the change counter that
+    /// belongs to it. `rich` peers accept files and images, and `text_limit`
+    /// is the longest text they accept. The counter is `None` when the
+    /// platform has none or the clipboard changed while it was read.
+    pub(crate) async fn read_with_sequence(
+        &self,
+        rich: bool,
+        text_limit: usize,
+    ) -> Result<(Option<Content>, Option<u64>), String> {
         match self {
             Self::Native(handle) => {
                 access_native(handle.clone(), move |clipboard| {
-                    match clipboard.get().file_list() {
-                        Ok(paths) if !paths.is_empty() => return Ok(Some(Content::Files(paths))),
-                        Ok(_) | Err(Error::ContentNotAvailable) => {}
-                        Err(error) => return Err(error),
-                    }
-                    let text = optional_text(clipboard.get_text());
-                    choose(text, rich, text_limit, || match clipboard.get_image() {
-                        Ok(image) => Ok(Some(Content::Image {
-                            width: image.width,
-                            height: image.height,
-                            rgba: image.bytes.into_owned(),
-                        })),
-                        Err(Error::ContentNotAvailable) => Ok(None),
-                        Err(error) => Err(error),
-                    })
+                    let before = native_sequence();
+                    let content = read_native(clipboard, rich, text_limit)?;
+                    let sequence = before.filter(|_| native_sequence() == before);
+                    Ok((content, sequence))
                 })
                 .await
             }
             #[cfg(test)]
-            Self::Memory(contents) => {
-                let formats = contents
-                    .lock()
-                    .map_err(|_| "Clipboard unavailable.")?
-                    .clone();
+            Self::Memory(memory) => {
+                let mut memory = memory.lock().map_err(|_| "Clipboard unavailable.")?;
+                memory.reads += 1;
+                let formats = &memory.formats;
                 if let Some(files) = formats.iter().find(|c| matches!(c, Content::Files(_))) {
-                    return Ok(Some(files.clone()));
+                    return Ok((Some(files.clone()), Some(memory.changes)));
                 }
                 let text = formats.iter().find_map(|c| match c {
                     Content::Text(text) if !text.is_empty() => Some(text.clone()),
@@ -88,6 +122,7 @@ impl Clipboard {
                         .find(|c| matches!(c, Content::Image { .. }))
                         .cloned())
                 })
+                .map(|content| (content, Some(memory.changes)))
                 .map_err(|_| "Clipboard unavailable.".into())
             }
         }
@@ -115,11 +150,116 @@ impl Clipboard {
                 .await
             }
             #[cfg(test)]
-            Self::Memory(contents) => {
-                *contents.lock().map_err(|_| "Clipboard unavailable.")? = vec![content];
+            Self::Memory(memory) => {
+                let mut memory = memory.lock().map_err(|_| "Clipboard unavailable.")?;
+                memory.formats = vec![content];
+                memory.changes += 1;
                 Ok(())
             }
         }
+    }
+}
+
+fn read_native(
+    clipboard: &mut SystemClipboard,
+    rich: bool,
+    text_limit: usize,
+) -> Result<Option<Content>, Error> {
+    match clipboard.get().file_list() {
+        Ok(paths) if !paths.is_empty() => return Ok(Some(Content::Files(paths))),
+        Ok(_) | Err(Error::ContentNotAvailable) => {}
+        Err(error) => return Err(error),
+    }
+    let text = optional_text(clipboard.get_text());
+    choose(text, rich, text_limit, || match clipboard.get_image() {
+        Ok(image) => Ok(Some(Content::Image {
+            width: image.width,
+            height: image.height,
+            rgba: image.bytes.into_owned(),
+        })),
+        Err(Error::ContentNotAvailable) => Ok(None),
+        Err(error) => Err(error),
+    })
+}
+
+#[cfg(windows)]
+fn native_sequence() -> Option<u64> {
+    // Zero means this process has no access to the clipboard's window station.
+    let sequence =
+        unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
+    (sequence != 0).then_some(u64::from(sequence))
+}
+#[cfg(not(windows))]
+fn native_sequence() -> Option<u64> {
+    None
+}
+
+/// Compresses a copied picture for a peer. Fast PNG keeps screenshots at a
+/// fraction of their RGBA size without holding up the switch.
+pub(crate) fn encode_png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let failed = |_| "The copied picture could not be compressed.".to_string();
+    let size = |n: usize| u32::try_from(n).map_err(|_| "The copied picture is too large.");
+    let mut png = Vec::with_capacity(rgba.len() / 8);
+    let mut encoder = png::Encoder::new(&mut png, size(width)?, size(height)?);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header().map_err(failed)?;
+    writer.write_image_data(rgba).map_err(failed)?;
+    writer.finish().map_err(failed)?;
+    Ok(png)
+}
+
+/// Decodes a PNG from a peer into RGBA. Its header must match the size the
+/// peer declared, and the decoder may not allocate much beyond that picture.
+pub(crate) fn decode_png(png: &[u8], width: usize, height: usize) -> Result<Vec<u8>, String> {
+    let invalid = || "The received picture is invalid.".to_string();
+    let rgba_len = width
+        .checked_mul(height)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|n| *n > 0)
+        .ok_or_else(invalid)?;
+    let limits = png::Limits {
+        bytes: rgba_len.saturating_add(1 << 20),
+    };
+    let mut decoder = png::Decoder::new_with_limits(std::io::Cursor::new(png), limits);
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().map_err(|_| invalid())?;
+    let (w, h) = reader.info().size();
+    if usize::try_from(w) != Ok(width) || usize::try_from(h) != Ok(height) {
+        return Err(invalid());
+    }
+    let size = reader
+        .output_buffer_size()
+        .filter(|n| *n <= rgba_len)
+        .ok_or_else(invalid)?;
+    let mut pixels = vec![0u8; size];
+    let frame = reader.next_frame(&mut pixels).map_err(|_| invalid())?;
+    if frame.width != w || frame.height != h || frame.bit_depth != png::BitDepth::Eight {
+        return Err(invalid());
+    }
+    pixels.truncate(frame.buffer_size());
+    let rgba = match frame.color_type {
+        png::ColorType::Rgba => pixels,
+        png::ColorType::Rgb => pixels
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|&[r, g, b]| [r, g, b, 255])
+            .collect(),
+        png::ColorType::GrayscaleAlpha => pixels
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&[g, a]| [g, g, g, a])
+            .collect(),
+        png::ColorType::Grayscale => pixels.iter().flat_map(|&g| [g, g, g, 255]).collect(),
+        png::ColorType::Indexed => return Err(invalid()),
+    };
+    if rgba.len() == rgba_len {
+        Ok(rgba)
+    } else {
+        Err(invalid())
     }
 }
 
@@ -189,6 +329,27 @@ fn retry_occupied<T>(mut operation: impl FnMut() -> Result<T, Error>) -> Result<
         }
     }
     operation()
+}
+
+/// A screenshot-like RGBA picture: flat panels, a gradient and some detail.
+#[cfg(test)]
+pub(crate) fn screenshot(width: usize, height: usize) -> Vec<u8> {
+    let mut rgba = Vec::with_capacity(width * height * 4);
+    for y in 0..height {
+        for x in 0..width {
+            let pixel = if y < height / 8 {
+                [32, 32, 40, 255]
+            } else if x < width / 4 {
+                [(y % 256) as u8, 90, 160, 255]
+            } else if (x / 7 + y / 11) % 9 == 0 {
+                [(x * 31 % 256) as u8, (y * 17 % 256) as u8, 7, 200]
+            } else {
+                [250, 250, 250, 255]
+            };
+            rgba.extend_from_slice(&pixel);
+        }
+    }
+    rgba
 }
 
 #[cfg(test)]
@@ -296,6 +457,87 @@ mod tests {
             optional_text(Err(Error::ConversionFailure)),
             Err(Error::ConversionFailure)
         ));
+    }
+
+    #[test]
+    fn pictures_round_trip_through_png_and_shrink() {
+        let (width, height) = (640, 360);
+        let rgba = screenshot(width, height);
+        let png = encode_png(width, height, &rgba).unwrap();
+        assert!(
+            png.len() * 6 < rgba.len(),
+            "{} of {}",
+            png.len(),
+            rgba.len()
+        );
+        assert_eq!(decode_png(&png, width, height).unwrap(), rgba);
+        // Pixels with any alpha survive exactly.
+        let odd: Vec<u8> = (0..3 * 2 * 4).map(|n| (n * 37 % 256) as u8).collect();
+        assert_eq!(
+            decode_png(&encode_png(3, 2, &odd).unwrap(), 3, 2).unwrap(),
+            odd
+        );
+    }
+
+    #[test]
+    fn received_pngs_must_match_the_declared_size() {
+        let png = encode_png(10, 10, &[7; 400]).unwrap();
+        assert!(decode_png(&png, 100, 100).is_err());
+        assert!(decode_png(&png, 10, 11).is_err());
+        assert!(decode_png(&png, 0, 10).is_err());
+        assert!(decode_png(&png, usize::MAX, 2).is_err());
+        assert!(decode_png(&png[..png.len() / 2], 10, 10).is_err());
+        assert!(decode_png(b"not a picture", 10, 10).is_err());
+        assert!(encode_png(10, 10, &[0; 399]).is_err());
+        // Another encoder's RGB or grayscale picture still becomes RGBA.
+        let mut gray = Vec::new();
+        let mut encoder = png::Encoder::new(&mut gray, 2, 1);
+        encoder.set_color(png::ColorType::Grayscale);
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[0, 200]).unwrap();
+        writer.finish().unwrap();
+        assert_eq!(
+            decode_png(&gray, 2, 1).unwrap(),
+            [0, 0, 0, 255, 200, 200, 200, 255]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_test_clipboard_counts_changes_and_reads() {
+        let clipboard = Clipboard::in_memory();
+        assert_eq!(clipboard.sequence(), Some(0));
+        clipboard.write(Content::Text("a".into())).await.unwrap();
+        clipboard.offer(vec![picture()]);
+        assert_eq!(clipboard.sequence(), Some(2));
+        let (content, sequence) = clipboard.read_with_sequence(true, 8).await.unwrap();
+        assert!(matches!(content, Some(Content::Image { .. })));
+        assert_eq!(sequence, Some(2));
+        assert_eq!(clipboard.reads(), 1);
+        // Writing nothing leaves the clipboard and its counter alone.
+        clipboard.write(Content::Text(String::new())).await.unwrap();
+        assert_eq!(clipboard.sequence(), Some(2));
+    }
+
+    /// Replaces the text on the system clipboard, so it runs only on request, in an
+    /// interactive session: `cargo test native_clipboard_sequence -- --ignored`.
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "replaces the system clipboard"]
+    async fn native_clipboard_sequence_moves_with_each_write_and_matches_the_read() {
+        let clipboard = Clipboard::native();
+        let before = clipboard
+            .sequence()
+            .expect("an interactive session has a clipboard counter");
+        let text = "TrapLink clipboard sequence test";
+        clipboard.write(Content::Text(text.into())).await.unwrap();
+        let after = clipboard.sequence().unwrap();
+        assert!(after > before, "{before} -> {after}");
+        let (content, sequence) = clipboard
+            .read_with_sequence(false, usize::MAX)
+            .await
+            .unwrap();
+        assert!(matches!(content, Some(Content::Text(read)) if read == text));
+        assert_eq!(sequence, Some(after));
     }
 
     #[test]

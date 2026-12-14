@@ -11,8 +11,9 @@ import { BusyIcon, ConfirmDialog, IconButton, PageHeading, SecurityNote } from "
 import { messageFrom, nativeCommand, type LoginResult, type LoginStart } from "@/lib/bridge";
 import type { Desktop } from "@/lib/use-desktop";
 import { AccountDevices } from "@/components/AccountDevices";
+import { startLoginPoll, type LoginCheck } from "@/lib/login-poll";
 
-export function Account({ desktop, onPreferences }: { desktop: Desktop; onPreferences: () => void }) {
+export function Account({ desktop, active = true, onPreferences }: { desktop: Desktop; active?: boolean; onPreferences: () => void }) {
   const [login, setLogin] = useState<LoginStart | null>(null);
   const [status, setStatus] = useState<"pending" | "expired" | "denied" | "failed">("pending");
   const [loginError, setLoginError] = useState("");
@@ -20,28 +21,28 @@ export function Account({ desktop, onPreferences }: { desktop: Desktop; onPrefer
   const [loggingOut, setLoggingOut] = useState(false);
   const [canceling, setCanceling] = useState(false);
   const loginGeneration = useRef(0);
+  const runningCheck = useRef<LoginCheck<LoginResult>>(null);
   const account = desktop.snapshot?.account;
   const serverConfigured = !!desktop.snapshot?.settings.authServerUrl;
 
   useEffect(() => {
     if (!login || status !== "pending") return;
-    let disposed = false;
-    let polling = false;
     const generation = loginGeneration.current;
-    const timer = window.setInterval(async () => {
-      if (polling) return;
-      polling = true;
-      try {
-        const response = await nativeCommand<LoginResult>("poll_login");
-        if (disposed || generation !== loginGeneration.current) return;
-        if (response.status === "authorized") { setLogin(null); await desktop.refresh(); toast.success("Account connected."); }
+    const current = () => generation === loginGeneration.current;
+    // Each check waits in the app until the server allows it, so checks start back to back.
+    const stop = startLoginPoll({
+      key: generation,
+      check: () => nativeCommand<LoginResult>("poll_login"),
+      running: runningCheck,
+      onDone: response => {
+        if (!current()) return;
+        if (response.status === "authorized") { setLogin(null); void desktop.refresh(true).then(() => toast.success("Account connected.")); }
         else if (response.status === "expired" || response.status === "denied") setStatus(response.status);
-      } catch (error) {
-        if (!disposed && generation === loginGeneration.current) { setLoginError(messageFrom(error)); setStatus("failed"); }
-      } finally { polling = false; }
-    }, Math.max(3, login.interval) * 1000);
-    const expiry = window.setTimeout(() => { if (!disposed && generation === loginGeneration.current) setStatus("expired"); }, login.expiresIn * 1000);
-    return () => { disposed = true; window.clearInterval(timer); window.clearTimeout(expiry); };
+      },
+      onError: error => { if (current()) { setLoginError(messageFrom(error)); setStatus("failed"); } },
+    });
+    const expiry = window.setTimeout(() => { if (current()) setStatus("expired"); }, login.expiresIn * 1000);
+    return () => { stop(); window.clearTimeout(expiry); };
   }, [login, status, desktop.refresh]);
 
   async function startLogin() {
@@ -72,9 +73,9 @@ export function Account({ desktop, onPreferences }: { desktop: Desktop; onPrefer
       <div className="account-main">
       <Card>
         <CardHeader><CardTitle>{account ? "Account connected" : login ? "Authorize app" : "Connect account"}</CardTitle><CardDescription>{account ? "This session belongs to this computer." : "Sign in from your browser to authorize TrapLink."}</CardDescription></CardHeader>
-        <CardContent>{account ? <div className="account-connected"><div className="account-details"><Avatar className="size-11 rounded-lg"><AvatarFallback className="rounded-lg text-base font-medium">{(account.name || account.email).slice(0, 1).toLocaleUpperCase("en-US")}</AvatarFallback></Avatar><div><h2>{account.name || "My account"}</h2><p>{account.email}</p></div></div><Badge variant="secondary"><ShieldCheck />Authorized</Badge><Button variant="outline" onClick={() => setLoggingOut(true)} disabled={!!desktop.busy}><LogOut data-icon="inline-start" />Sign out</Button></div> : login ? <div className="account-login"><p>Enter this code on the authorization page.</p><div className="login-code"><strong>{login.userCode}</strong><IconButton label="Copy authorization code" hint={copied ? "Copied" : "Copy code"} onClick={() => void copyCode()}>{copied ? <Check /> : <Copy />}</IconButton></div>{status === "pending" ? <><Button disabled={!!desktop.busy} onClick={() => void desktop.run("open-login", () => nativeCommand("reopen_login"))}>Open authorization<ExternalLink data-icon="inline-end" /></Button><p className="login-pending"><Spinner />Waiting for authorization…</p></> : <><Alert variant="destructive"><AlertTitle>{status === "expired" ? "This code expired" : status === "failed" ? "Sign-in failed" : "Authorization denied"}</AlertTitle><AlertDescription>{status === "failed" && loginError ? <p>{loginError}</p> : null}<p>Create a new code to try again.</p></AlertDescription></Alert><Button onClick={() => void startLogin()} disabled={!!desktop.busy}>Create new code</Button></>}<Button variant="link" onClick={() => void cancelLogin()}>Cancel</Button></div> : <div className="account-intro">{desktop.snapshot?.accountExpired ? <Alert><AlertTitle>Sign in again</AlertTitle><AlertDescription>This computer's sign-in expired or was revoked from another device.</AlertDescription></Alert> : null}<p>Connect your account to save and restore an encrypted backup across computers.</p><Button disabled={!desktop.native || !serverConfigured || !!desktop.busy || canceling} onClick={() => void startLogin()}><BusyIcon busy={desktop.busy === "login"} />Sign in<ArrowRight data-icon="inline-end" /></Button>{!desktop.native ? <span className="account-hint">Open the desktop app to connect your account.</span> : !serverConfigured ? <Button variant="link" onClick={onPreferences}>Set up authentication server</Button> : <span className="account-hint">The authorization page will open in your browser.</span>}</div>}</CardContent>
+        <CardContent>{account ? <div className="account-connected"><div className="account-details"><Avatar className="size-11 rounded-lg"><AvatarFallback className="rounded-lg text-base font-medium">{(account.name || account.email).slice(0, 1).toLocaleUpperCase("en-US")}</AvatarFallback></Avatar><div><h2>{account.name || "My account"}</h2><p>{account.email}</p></div></div><Badge variant="secondary"><ShieldCheck />Authorized</Badge><Button variant="outline" onClick={() => setLoggingOut(true)} disabled={!!desktop.busy}><LogOut data-icon="inline-start" />Sign out</Button></div> : login ? <div className="account-login"><p>Enter this code on the authorization page.</p><div className="login-code"><strong>{login.userCode}</strong><IconButton label="Copy authorization code" hint={copied ? "Copied" : "Copy code"} onClick={() => void copyCode()}>{copied ? <Check /> : <Copy />}</IconButton></div>{status === "pending" ? <><Button disabled={!!desktop.busy} onClick={() => void desktop.run("open-login", () => nativeCommand("reopen_login"))}>Open authorization<ExternalLink data-icon="inline-end" /></Button><p className="login-pending"><Spinner />Waiting for authorization…</p><span className="account-hint">After you approve in the browser, TrapLink finishes signing in on its own.</span></> : <><Alert variant="destructive"><AlertTitle>{status === "expired" ? "This code expired" : status === "failed" ? "Sign-in failed" : "Authorization denied"}</AlertTitle><AlertDescription>{status === "failed" && loginError ? <p>{loginError}</p> : null}<p>Create a new code to try again.</p></AlertDescription></Alert><Button onClick={() => void startLogin()} disabled={!!desktop.busy}>Create new code</Button></>}<Button variant="link" onClick={() => void cancelLogin()}>Cancel</Button></div> : <div className="account-intro">{desktop.snapshot?.accountExpired ? <Alert><AlertTitle>Sign in again</AlertTitle><AlertDescription>This computer's sign-in expired or was revoked from another device.</AlertDescription></Alert> : null}<p>Connect your account to save and restore an encrypted backup across computers.</p><Button disabled={!desktop.native || !serverConfigured || !!desktop.busy || canceling} onClick={() => void startLogin()}><BusyIcon busy={desktop.busy === "login"} />Sign in<ArrowRight data-icon="inline-end" /></Button>{!desktop.native ? <span className="account-hint">Open the desktop app to connect your account.</span> : !serverConfigured ? <Button variant="link" onClick={onPreferences}>Set up authentication server</Button> : <span className="account-hint">The authorization page will open in your browser.</span>}</div>}</CardContent>
       </Card>
-      {account ? <AccountDevices desktop={desktop} onSignOut={() => setLoggingOut(true)} /> : null}
+      {account ? <AccountDevices desktop={desktop} active={active} onSignOut={() => setLoggingOut(true)} /> : null}
       </div>
       <Card><CardHeader><CardTitle>About this session</CardTitle><CardDescription>Your local data stays on this computer.</CardDescription></CardHeader><CardContent className="account-aside"><SecurityNote>Credentials are stored in the operating system's secure keychain.</SecurityNote><SecurityNote>Local connections require pairing and permissions, even with your account connected.</SecurityNote></CardContent></Card>
     </div>

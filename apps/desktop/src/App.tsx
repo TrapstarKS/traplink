@@ -16,7 +16,7 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { Brand, EmptyState, NativeNotice, StatusBadge } from "@/components/common";
 import { useDesktop } from "@/lib/use-desktop";
 import { InputConsentPrompt } from "@/components/InputConsentPrompt";
-import { messageFrom, nativeCommand, type Settings } from "@/lib/bridge";
+import { messageFrom, nativeCommand, type DesktopSnapshot, type Settings } from "@/lib/bridge";
 import { checkOnStartup, requestUpdatesFocus } from "@/lib/updater";
 import { Connections } from "@/pages/Connections";
 
@@ -112,7 +112,7 @@ export default function App() {
   function changeTheme(next: Theme) {
     if (!desktop.native) { setPreviewTheme(next); return; }
     const settings = desktop.snapshot?.settings;
-    if (settings && settings.theme !== next) void desktop.run("theme", () => nativeCommand("update_settings", { settings: { ...settings, theme: next }, base: settings }));
+    if (settings && settings.theme !== next) void desktop.run("theme", async () => desktop.apply(await nativeCommand<DesktopSnapshot>("update_settings", { settings: { ...settings, theme: next }, base: settings })), undefined, { refresh: false });
   }
 
   useEffect(() => { document.documentElement.dataset.hydrated = "1"; }, []);
@@ -191,7 +191,7 @@ export default function App() {
             </Suspense>
           </div>
           {openedPanels.account && <div hidden={page !== "account" || !ready}>
-            <Suspense fallback={<PageLoading label="Loading account" />}><Account desktop={desktop} onPreferences={() => navigate("preferences")} /></Suspense>
+            <Suspense fallback={<PageLoading label="Loading account" />}><Account desktop={desktop} active={page === "account" && ready} onPreferences={() => navigate("preferences")} /></Suspense>
           </div>}
           {openedPanels.preferences && <div hidden={page !== "preferences" || !ready}>
             <Suspense fallback={<PageLoading label="Loading preferences" />}><Preferences desktop={desktop} /></Suspense>
