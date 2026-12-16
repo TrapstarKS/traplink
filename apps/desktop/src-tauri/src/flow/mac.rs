@@ -253,7 +253,11 @@ fn handle(build: impl FnOnce(&mut HookCtx, bool) -> Result<RawEvent, bool>) -> b
         }
         Some(Captured::Event(event)) => {
             if let Some(session) = logic.session {
-                let _ = tx.send(Captured::Forwarded { session, event });
+                let _ = tx.send(Captured::Forwarded {
+                    session,
+                    event,
+                    caps_lock: None,
+                });
             }
         }
         Some(other) => {

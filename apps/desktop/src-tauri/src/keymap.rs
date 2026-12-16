@@ -3,7 +3,20 @@
 const NONE: u16 = 0xFFFF;
 const EXT: u16 = 0x100;
 
-const KEYS: &[(&str, u16, u16)] = &[
+// One source of truth for both hook directions and the receiver's name lookup.
+// Store indices, not strings, in the sparse scan tables. Zero is unmapped.
+macro_rules! physical_keys {
+    ($(($code:literal, $scan:expr, $mac:expr)),* $(,)?) => {
+        const KEYS: &[(&str, u16, u16)] = &[$(($code, $scan, $mac)),*];
+        fn by_code(code: &str) -> Option<(u16, u16)> {
+            match code {
+                $($code => Some(($scan, $mac)),)*
+                _ => None,
+            }
+        }
+    };
+}
+physical_keys![
     ("KeyA", 0x1E, 0x00),
     ("KeyS", 0x1F, 0x01),
     ("KeyD", 0x20, 0x02),
@@ -109,6 +122,24 @@ const KEYS: &[(&str, u16, u16)] = &[
     ("ContextMenu", EXT | 0x5D, NONE),
 ];
 
+const fn index<const N: usize>(mac: bool) -> [u8; N] {
+    assert!(KEYS.len() <= u8::MAX as usize);
+    let mut table = [0; N];
+    let mut i = 0;
+    while i < KEYS.len() {
+        let (_, scan, kvk) = KEYS[i];
+        let id = if mac { kvk } else { scan };
+        if id != NONE {
+            assert!(table[id as usize] == 0);
+            table[id as usize] = (i + 1) as u8;
+        }
+        i += 1;
+    }
+    table
+}
+static SCAN: [u8; 512] = index(false);
+static MAC: [u8; 128] = index(true);
+
 const MAC_GRAVE: u16 = 0x32;
 const MAC_SECTION: u16 = 0x0A;
 fn iso_swap(kvk: u16, iso: bool) -> u16 {
@@ -124,26 +155,23 @@ pub fn codes() -> impl Iterator<Item = &'static str> {
 }
 pub fn code_for_scan(scan: u32, extended: bool) -> Option<&'static str> {
     let id = u16::try_from(scan).ok().filter(|s| *s <= 0xFF)? | if extended { EXT } else { 0 };
-    KEYS.iter()
-        .find(|(_, s, _)| *s == id)
-        .map(|(code, _, _)| *code)
+    let i = SCAN[id as usize].checked_sub(1)?;
+    Some(KEYS[i as usize].0)
 }
 pub fn scan_for_code(code: &str) -> Option<(u16, bool)> {
-    KEYS.iter()
-        .find(|(c, _, _)| *c == code)
-        .map(|(_, s, _)| (s & 0xFF, s & EXT != 0))
+    let (s, _) = by_code(code)?;
+    Some((s & 0xFF, s & EXT != 0))
 }
 pub fn scan_for_mac(kvk: u16, iso: bool) -> Option<(u32, bool)> {
     let kvk = iso_swap(kvk, iso);
-    KEYS.iter()
-        .find(|(_, _, m)| *m == kvk && kvk != NONE)
-        .map(|(_, s, _)| (u32::from(s & 0xFF), s & EXT != 0))
+    let i = MAC.get(kvk as usize)?.checked_sub(1)?;
+    let s = KEYS[i as usize].1;
+    Some((u32::from(s & 0xFF), s & EXT != 0))
 }
 pub fn mac_for_code(code: &str, iso: bool) -> Option<u16> {
     let code = swap_command_control(code);
-    KEYS.iter()
-        .find(|(c, _, m)| *c == code && *m != NONE)
-        .map(|(_, _, m)| iso_swap(*m, iso))
+    let (_, m) = by_code(code)?;
+    (m != NONE).then(|| iso_swap(m, iso))
 }
 pub fn swap_command_control(code: &str) -> &str {
     match code {
@@ -216,6 +244,42 @@ pub fn mac_scroll(lines: (i64, i64), points: (f64, f64), continuous: bool) -> (i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Also runnable without Tauri via rustc --edition 2021 -O --test src/keymap.rs.
+    #[test]
+    #[ignore]
+    fn key_lookup_benchmark() {
+        use std::{hint::black_box, time::Instant};
+        let measure = |label: &str, lookup: &mut dyn FnMut(&str, u16, u16)| {
+            let mut samples = [0.; 9];
+            for sample in &mut samples {
+                let start = Instant::now();
+                for _ in 0..20_000 {
+                    for &(code, scan, mac) in KEYS {
+                        lookup(code, scan, mac);
+                    }
+                }
+                *sample = start.elapsed().as_nanos() as f64 / (20_000 * KEYS.len()) as f64;
+            }
+            samples.sort_by(f64::total_cmp);
+            println!("{label}: {:.2} ns/key (median)", samples[4]);
+        };
+        measure("Windows capture", &mut |_, scan, _| {
+            black_box(code_for_scan(
+                black_box(u32::from(scan & 255)),
+                black_box(scan & EXT != 0),
+            ));
+        });
+        measure("Mac capture", &mut |_, _, mac| {
+            black_box(scan_for_mac(black_box(mac), false));
+        });
+        measure("Windows to Mac", &mut |_, scan, _| {
+            black_box(
+                code_for_scan(black_box(u32::from(scan & 255)), black_box(scan & EXT != 0))
+                    .and_then(|code| mac_for_code(black_box(code), false)),
+            );
+        });
+    }
 
     #[test]
     fn tables_have_unique_identities() {

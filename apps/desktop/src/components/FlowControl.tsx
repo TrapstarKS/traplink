@@ -23,7 +23,7 @@ export type FlowEdge = "left" | "right" | "top" | "bottom";
 export type FlowMode = "edge" | "ctrl_edge";
 export interface FlowPeerStatus { edge: FlowEdge; mode: FlowMode; delayMs: number; blockWhileButton: boolean; clipboard: boolean }
 export type FlowLinkState = "connected" | "reconnecting" | "waiting" | "remote_closed" | "offline";
-export interface FlowLinkStatus { state: FlowLinkState; attempt: number; nextRetryMs?: number | null; rttMs?: number | null; lastError?: string | null }
+export interface FlowLinkStatus { state: FlowLinkState; attempt: number; nextRetryMs?: number | null; rttMs?: number | null; lastError?: string | null; capsLockSync?: boolean }
 export interface FlowCaptureStatus { installed: boolean; reinstalls: number; lastReinstallAgoMs?: number | null; reason?: "removed" | "repair" | null }
 export interface FlowError { code: string; peer?: string | null; detail: string }
 interface FlowTiming { peer: string; elapsedMs: number }
@@ -272,6 +272,11 @@ export function FlowControl({ peer, peers, available, clipboardSupported, clipbo
         {saving && !waiting && !repairing ? <Spinner aria-label="Saving Flow settings" /> : null}
       </div>
       <p>{guidance}</p>
+      {!readError && !isMac && peer.platform === "macos" && link?.state === "connected" && link.capsLockSync != null ? (
+        <p>{link.capsLockSync
+          ? "When you type on this Mac, Caps Lock follows your Windows keyboard light."
+          : "Update TrapLink on the Mac to keep Caps Lock in sync with your keyboard light."}</p>
+      ) : null}
       {!readError && (handoff != null || lastReturn != null) ? <dl className="flow-timings" aria-label="Measured switches">
         {handoff != null ? <div title="From the edge trigger until this computer begins forwarding input."><dt>Last switch to {peer.name}</dt><dd>{elapsed(handoff)}</dd></div> : null}
         {lastReturn != null ? <div title="From crossing the return edge until the other computer confirms release."><dt>Last return to {peer.name}</dt><dd>{elapsed(lastReturn)}</dd></div> : null}

@@ -333,7 +333,12 @@ impl Core {
                 .into_iter()
                 .filter(|w| !self.startup_warnings.contains(w)),
         );
-        let devices = match crate::devices::inventory_cached(refresh_devices) {
+        let inventory = if refresh_devices {
+            crate::devices::inventory_cached(true)
+        } else {
+            crate::devices::last_inventory()
+        };
+        let devices = match inventory {
             Ok(devices) => devices,
             Err(error) => {
                 warnings.push(error);
@@ -671,6 +676,30 @@ mod tests {
         assert!(core.listening.load(Ordering::Relaxed));
         assert!(!lan_warning(&core));
         listener.abort();
+    }
+
+    /// Compare the full snapshot paths on the same machine with warm network
+    /// addresses. A forced enumeration represents the former cold HID miss.
+    #[test]
+    #[ignore]
+    fn desktop_ready_benchmark() {
+        let directory = tempfile::tempdir().unwrap();
+        let core = Core::for_test(directory.path().to_path_buf(), 48372);
+        core.addresses();
+        let mut blocking = Vec::new();
+        let mut independent = Vec::new();
+        for _ in 0..9 {
+            let start = Instant::now();
+            let fresh = core.snapshot_with(true).unwrap();
+            blocking.push(start.elapsed());
+            let start = Instant::now();
+            let cached = core.snapshot().unwrap();
+            independent.push(start.elapsed());
+            assert_eq!(fresh.devices.len(), cached.devices.len());
+            assert_eq!(fresh.warnings, cached.warnings);
+        }
+        stats("snapshot with HID miss", blocking);
+        stats("snapshot independent of HID", independent);
     }
 
     /// Measures the snapshot path on this machine's real HID devices.

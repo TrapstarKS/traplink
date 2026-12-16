@@ -136,6 +136,7 @@ async fn rapid_handoffs_over_an_authenticated_link() {
                         target,
                         token,
                         FlowPacket::Input {
+                            caps_lock: None,
                             event: InputEvent::MoveBy { dx, dy },
                         },
                     )

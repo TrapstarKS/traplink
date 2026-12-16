@@ -6,9 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Without a device-change signature (macOS, Linux), periodic snapshots reuse the last list
-/// this long. It is not a multiple of the 5 s poll, so at most every third poll enumerates.
-/// The same age applies to a list made right after the signature changed (see `Entry`).
+/// Age for a list made right after the signature changed (see `Entry`)
+/// and the general inventory cache without a device-change signature.
 const INVENTORY_TTL: Duration = Duration::from_secs(12);
 /// Without a signature, the Devices page (which asks every 2 s to follow plug and unplug)
 /// accepts a list only this old, so a new device shows up within a few seconds there too.
@@ -176,8 +175,8 @@ pub fn inventory() -> Result<Vec<Device>, String> {
 
 /// Device list for snapshots. Enumerating HID devices is slow (it opens every interface
 /// and reads its strings) and shares the HID thread with HID++ requests, so the list is
-/// reused while the set of present HID interfaces is unchanged. On Windows that check is a
-/// cheap Configuration Manager query with no device I/O; elsewhere a short TTL applies.
+/// reused while the set of present HID interfaces is unchanged. Windows notifies
+/// us of changes. Elsewhere a short TTL applies.
 /// `force` always enumerates (explicit refresh from the Devices page).
 pub fn inventory_cached(force: bool) -> Result<Vec<Device>, String> {
     inventory_within(force, INVENTORY_TTL)
@@ -194,10 +193,24 @@ fn inventory_within(force: bool, unsigned_ttl: Duration) -> Result<Vec<Device>, 
     )
 }
 
-/// Device list for the Devices page, which polls it to follow plug and unplug.
+/// General snapshots only include the last completed inventory. They never
+/// start a scan or wait on the HID thread, even during the first enumeration.
+pub fn last_inventory() -> Result<Vec<Device>, String> {
+    let state = INVENTORY_CACHE
+        .state
+        .lock()
+        .map_err(|_| "Device list lock is unavailable.")?;
+    Ok(state
+        .entry
+        .as_ref()
+        .map(|entry| entry.devices.clone())
+        .unwrap_or_default())
+}
+
+/// Only views that show devices poll for plug and unplug.
 #[tauri::command]
-pub async fn get_devices() -> Result<Vec<Device>, String> {
-    tokio::task::spawn_blocking(|| inventory_within(false, DEVICES_PAGE_TTL))
+pub async fn get_devices(force: Option<bool>) -> Result<Vec<Device>, String> {
+    tokio::task::spawn_blocking(move || inventory_within(force.unwrap_or(false), DEVICES_PAGE_TTL))
         .await
         .map_err(|_| "Device inventory task failed.".to_string())?
 }
@@ -239,7 +252,7 @@ fn cached_within(
         if !force {
             if let Some(entry) = &state.entry {
                 // While another HID job is queued or running, the last list is better
-                // than blocking the whole snapshot behind it.
+                // than blocking the device list behind it.
                 if hid_busy || entry.fresh(now, signature(), unsigned_ttl) {
                     return Ok(entry.devices.clone());
                 }
@@ -321,13 +334,56 @@ fn collection(info: &hidapi::DeviceInfo) -> Collection {
     }
 }
 
-/// Signature of the present HID interface paths: the same list hidapi walks to enumerate,
-/// read from the Configuration Manager without opening any device (well under 1 ms).
+#[cfg(windows)]
+const HID_INTERFACE: windows_sys::core::GUID =
+    windows_sys::core::GUID::from_u128(0x4d1e55b2_f16f_11cf_88cb_001111000030);
+
+/// Register before the first enumeration. A change during enumeration makes
+/// that result stale on the very next poll. The callback and cache both live
+/// for the process lifetime. Never touch a device or take a lock in the callback.
 #[cfg(target_os = "windows")]
 fn interface_signature() -> Option<u64> {
-    use windows_sys::{core::GUID, Win32::Devices::DeviceAndDriverInstallation::*};
-    // GUID_DEVINTERFACE_HID, the class HidD_GetHidGuid returns.
-    const HID_INTERFACE: GUID = GUID::from_u128(0x4d1e55b2_f16f_11cf_88cb_001111000030);
+    use std::sync::{
+        atomic::{AtomicU64, Ordering},
+        OnceLock,
+    };
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
+    static WATCHING: OnceLock<bool> = OnceLock::new();
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+    unsafe extern "system" fn changed(
+        _: HCMNOTIFICATION,
+        _: *const std::ffi::c_void,
+        _: CM_NOTIFY_ACTION,
+        _: *const CM_NOTIFY_EVENT_DATA,
+        _: u32,
+    ) -> u32 {
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+        0
+    }
+    if *WATCHING.get_or_init(|| {
+        let mut filter = CM_NOTIFY_FILTER {
+            cbSize: size_of::<CM_NOTIFY_FILTER>() as u32,
+            FilterType: CM_NOTIFY_FILTER_TYPE_DEVICEINTERFACE,
+            ..Default::default()
+        };
+        filter.u.DeviceInterface.ClassGuid = HID_INTERFACE;
+        let mut handle = std::ptr::null_mut();
+        unsafe {
+            CM_Register_Notification(&filter, std::ptr::null(), Some(changed), &mut handle)
+                == CR_SUCCESS
+        }
+    }) {
+        Some(GENERATION.load(Ordering::Relaxed))
+    } else {
+        polled_signature()
+    }
+}
+
+/// Fallback if Configuration Manager cannot deliver notifications.
+#[cfg(windows)]
+fn polled_signature() -> Option<u64> {
+    use windows_sys::Win32::Devices::DeviceAndDriverInstallation::*;
     // The list can grow between the size query and the read; retry a few times.
     for _ in 0..4 {
         let mut length = 0u32;
@@ -825,9 +881,48 @@ mod tests {
     #[test]
     #[ignore]
     fn inventory_poll_benchmark() {
+        #[cfg(windows)]
+        {
+            // Interleave identical warm inventory polls, changing only the
+            // source of the signature. Include cloning the real device list.
+            let old = InventoryCache::new();
+            let new = InventoryCache::new();
+            let poll = |cache: &InventoryCache, signature: fn() -> Option<u64>| {
+                cached_within(
+                    cache,
+                    Instant::now(),
+                    false,
+                    crate::hid_thread::busy(),
+                    signature,
+                    inventory,
+                    INVENTORY_TTL,
+                )
+                .unwrap()
+            };
+            poll(&old, polled_signature);
+            poll(&new, interface_signature);
+            let mut samples = [[Duration::ZERO; 21]; 2];
+            for i in 0..21 {
+                for j in [i % 2, 1 - i % 2] {
+                    let start = Instant::now();
+                    for _ in 0..50 {
+                        std::hint::black_box(if j == 0 {
+                            poll(&old, polled_signature)
+                        } else {
+                            poll(&new, interface_signature)
+                        });
+                    }
+                    samples[j][i] = start.elapsed() / 50;
+                }
+            }
+            for (label, mut times) in ["polling", "notifications"].into_iter().zip(samples) {
+                times.sort_unstable();
+                println!("{label}: {:?} per warm inventory (median)", times[10]);
+            }
+        }
         let start = Instant::now();
         for _ in 0..1000 {
-            interface_signature();
+            std::hint::black_box(interface_signature());
         }
         println!("interface signature: {:?} per call", start.elapsed() / 1000);
         let start = Instant::now();

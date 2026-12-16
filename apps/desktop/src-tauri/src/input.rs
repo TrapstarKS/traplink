@@ -32,7 +32,7 @@ pub struct InputState {
     // Enigo's macOS destructor waits for posted native events. Reuse one idle
     // injector so that drain never stalls a handoff or the encrypted LAN reader.
     #[cfg(target_os = "macos")]
-    idle_injector: Option<enigo::Enigo>,
+    idle_injector: Option<(enigo::Enigo, bool)>,
     pub flow: FlowState,
     pub last_return: Option<crate::flow::FlowTiming>,
 }
@@ -45,7 +45,7 @@ impl InputState {
             receiver.release_all();
             #[cfg(target_os = "macos")]
             if receiver.codes.is_empty() && receiver.buttons.is_empty() {
-                self.idle_injector = Some(receiver.enigo);
+                self.idle_injector = Some((receiver.enigo, receiver.caps_lock));
             }
         }
     }
@@ -103,6 +103,10 @@ struct Receiver {
     cursor: Option<((i32, i32), Instant)>,
     #[cfg(target_os = "macos")]
     clicks: [ClickSeries; 3],
+    // Enigo 0.6 toggles its private AlphaShift flag on press, retains it
+    // on release and starts with it cleared. Keep the bit with the injector.
+    #[cfg(target_os = "macos")]
+    caps_lock: bool,
     #[cfg(target_os = "macos")]
     double_click_interval: Duration,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -402,14 +406,17 @@ fn start_session(
             enigo::Enigo::new(&settings).map_err(|_| "Input access is unavailable. On macOS, allow TrapLink in System Settings > Privacy & Security > Accessibility, then retry.".to_string())
         };
         #[cfg(target_os = "macos")]
-        let enigo = {
+        let (enigo, caps_lock) = {
             if !crate::macos::accessibility_trusted(false) {
                 return Err(
                     "Input access is unavailable. Allow TrapLink in macOS Accessibility settings."
                         .into(),
                 );
             }
-            state.idle_injector.take().map_or_else(new_injector, Ok)?
+            match state.idle_injector.take() {
+                Some(idle) => idle,
+                None => (new_injector()?, false),
+            }
         };
         #[cfg(target_os = "windows")]
         let enigo = new_injector()?;
@@ -422,6 +429,8 @@ fn start_session(
             cursor: None,
             #[cfg(target_os = "macos")]
             clicks: std::array::from_fn(|_| ClickSeries::default()),
+            #[cfg(target_os = "macos")]
+            caps_lock,
             #[cfg(target_os = "macos")]
             double_click_interval: crate::macos::double_click_interval(),
             enigo,
@@ -583,13 +592,9 @@ fn physical_key(code: &str) -> Option<enigo::Key> {
         }
     })
 }
-#[cfg(any(target_os = "windows", target_os = "macos"))]
-fn known_key(code: &str) -> bool {
-    key(code).is_some()
-}
-#[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn known_key(_: &str) -> bool {
-    true
+#[cfg(any(test, target_os = "macos"))]
+fn caps_target(current: bool, before_press: Option<bool>, is_caps: bool) -> bool {
+    before_press.unwrap_or(current) ^ is_caps
 }
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 fn legacy_key(code: &str) -> Option<enigo::Key> {
@@ -685,12 +690,13 @@ pub fn receive(
     peer: &str,
     session: Option<Uuid>,
     event: InputEvent,
+    caps_lock: Option<bool>,
 ) -> Result<Option<FlowReturnInfo>, String> {
+    #[cfg(not(target_os = "macos"))]
+    let _ = caps_lock;
     let checked = permitted_now(core, peer)?;
-    let unknown_key =
-        matches!(&event, InputEvent::Key { key, .. } if key.len() <= 32 && !known_key(key));
-    // A known key needs no second lookup: each one asks the OS for the
-    // foreground keyboard layout.
+    // Resolve short keys only on their first press. Repeats and releases
+    // must use the original mapping even if the foreground layout changed.
     if !matches!(&event, InputEvent::Key { key, .. } if key.len() <= 32) {
         validate(&event)?;
     }
@@ -700,7 +706,7 @@ pub fn receive(
         .as_mut()
         .filter(|r| r.matches(peer, session))
         .ok_or(INACTIVE)?;
-    if !receiver.accept_activity(Instant::now())? || unknown_key {
+    if !receiver.accept_activity(Instant::now())? {
         return Ok(None);
     }
     #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -710,12 +716,35 @@ pub fn receive(
         let result = match event {
             InputEvent::Key { key: code, down } => {
                 if down {
-                    let key = receiver
-                        .codes
-                        .get(&code)
-                        .copied()
-                        .or_else(|| key(&code))
-                        .ok_or("Unsupported key.")?;
+                    let Some(key) = receiver.codes.get(&code).copied().or_else(|| key(&code))
+                    else {
+                        return Ok(None);
+                    };
+                    #[cfg(target_os = "macos")]
+                    {
+                        let is_caps = code == "CapsLock";
+                        let target = caps_target(receiver.caps_lock, caps_lock, is_caps);
+                        if is_caps {
+                            if receiver.codes.contains_key(&code) || target == receiver.caps_lock {
+                                return Ok(None);
+                            }
+                            // A successful press below toggles AlphaShift.
+                            receiver
+                                .enigo
+                                .key(key, Direction::Press)
+                                .map_err(|e| format!("Native input injection failed: {e}"))?;
+                            receiver.caps_lock = target;
+                            receiver.codes.insert(code, key);
+                            return Ok(None);
+                        }
+                        if target != receiver.caps_lock {
+                            receiver
+                                .enigo
+                                .raw(crate::keymap::MAC_CAPS_LOCK, Direction::Click)
+                                .map_err(|e| format!("Caps Lock sync failed: {e}"))?;
+                            receiver.caps_lock = target;
+                        }
+                    }
                     receiver.enigo.key(key, Direction::Press).map(|()| {
                         receiver.codes.insert(code, key);
                     })
@@ -1023,7 +1052,7 @@ mod tests {
             move || {
                 let kept = keepalive(&core, &peer, None);
                 // A scroll of zero injects nothing but takes the full receive path.
-                let scrolled = receive(&core, &peer, None, InputEvent::Scroll { x: 0, y: 0 });
+                let scrolled = receive(&core, &peer, None, InputEvent::Scroll { x: 0, y: 0 }, None);
                 (kept, scrolled.map(|info| info.is_none()))
             }
         });
@@ -1059,7 +1088,7 @@ mod tests {
         // Without a busy lock every event sees the current permission.
         core.data.lock().unwrap().settings.input_enabled = false;
         assert!(keepalive(&core, &peer, None).is_err());
-        assert!(receive(&core, &peer, None, InputEvent::Scroll { x: 0, y: 0 }).is_err());
+        assert!(receive(&core, &peer, None, InputEvent::Scroll { x: 0, y: 0 }, None).is_err());
     }
 
     #[cfg(windows)]
@@ -1073,7 +1102,7 @@ mod tests {
                 let move_by = InputEvent::MoveBy { dx: 5, dy: 0 };
                 (
                     keepalive(&core, &peer, None),
-                    receive(&core, &peer, None, move_by).map(|_| ()),
+                    receive(&core, &peer, None, move_by, None).map(|_| ()),
                 )
             }
         });
@@ -1093,9 +1122,20 @@ mod tests {
                 continue;
             }
             assert!(key(code).is_some(), "{code}");
-            assert!(known_key(code), "{code}");
         }
-        assert!(!known_key("LaunchMail"));
+        assert!(key("LaunchMail").is_none());
+    }
+
+    #[test]
+    fn caps_follows_the_sending_keyboard_across_visits_and_legacy_toggles() {
+        for current in [false, true] {
+            for reported in [false, true] {
+                assert_eq!(caps_target(current, Some(reported), false), reported);
+                assert_eq!(caps_target(current, Some(reported), true), !reported);
+            }
+            assert_eq!(caps_target(current, None, false), current);
+            assert_eq!(caps_target(current, None, true), !current);
+        }
     }
 
     #[cfg(target_os = "macos")]

@@ -189,7 +189,12 @@ fn native_sequence() -> Option<u64> {
         unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() };
     (sequence != 0).then_some(u64::from(sequence))
 }
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
+fn native_sequence() -> Option<u64> {
+    use objc2_app_kit::NSPasteboard;
+    u64::try_from(NSPasteboard::generalPasteboard().changeCount()).ok()
+}
+#[cfg(not(any(windows, target_os = "macos")))]
 fn native_sequence() -> Option<u64> {
     None
 }

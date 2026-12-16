@@ -516,6 +516,7 @@ pub enum Captured {
     Forwarded {
         session: Uuid,
         event: InputEvent,
+        caps_lock: Option<bool>,
     },
     Move {
         dx: i32,
@@ -554,6 +555,8 @@ pub struct Arm {
 
 #[derive(Default)]
 pub struct CaptureLogic {
+    #[cfg(windows)]
+    sent_caps_lock: bool,
     pub arms: Vec<Arm>,
     session: Option<Uuid>,
     generation: u64,
@@ -712,6 +715,10 @@ impl CaptureLogic {
         }
     }
     pub fn start_forwarding(&mut self, anchor: (i32, i32)) {
+        #[cfg(windows)]
+        {
+            self.sent_caps_lock = false;
+        }
         self.generation = self.generation.wrapping_add(1);
         self.anchor = anchor;
         self.keys.begin();
@@ -773,7 +780,20 @@ impl CaptureLogic {
                     self.keys.route(id, true, false);
                     return (Verdict::Pass, Some(Captured::Emergency));
                 }
-                match self.keys.route(id, down, forwarding) {
+                let route = self.keys.route(id, down, forwarding);
+                // Windows owns the physical LED. Let the real press and its
+                // release reach it, even if the visit ends between them.
+                // Continue to suppress repeats and never echo injected events.
+                #[cfg(windows)]
+                if id == pressed::CAPS_LOCK {
+                    if route == Route::Forward {
+                        return (Verdict::Pass, self.key_event(id, down).map(Captured::Event));
+                    }
+                    if !down {
+                        return (Verdict::Pass, None);
+                    }
+                }
+                match route {
                     Route::Local => (Verdict::Pass, None),
                     Route::Drop => (Verdict::Swallow, None),
                     Route::Forward => (
@@ -1030,7 +1050,10 @@ async fn release_remote(core: &Core, peer: &str, visit: Visit, releases: Vec<Inp
             peer,
             &visit.link,
             visit.token,
-            FlowPacket::Input { event },
+            FlowPacket::Input {
+                event,
+                caps_lock: None,
+            },
         )
         .await
         .is_err()
@@ -1284,11 +1307,15 @@ async fn handle_capture(
         | Captured::MovesPending
         | Captured::Move { .. }
         | Captured::Event(_) => {}
-        Captured::Forwarded { session, event } => {
+        Captured::Forwarded {
+            session,
+            event,
+            caps_lock,
+        } => {
             if let Some((peer, _)) = forwarding(core, id).filter(|(_, token)| *token == session) {
                 if flush_moves(core, &peer, session).await {
                     if let Err(error) =
-                        send(core, &peer, session, FlowPacket::Input { event }).await
+                        send(core, &peer, session, FlowPacket::Input { event, caps_lock }).await
                     {
                         end(
                             core,
@@ -1428,6 +1455,7 @@ async fn flush_moves(core: &Core, peer: &str, session: Uuid) -> bool {
         pending.0 -= dx;
         pending.1 -= dy;
         let message = FlowPacket::Input {
+            caps_lock: None,
             event: InputEvent::MoveBy { dx, dy },
         };
         if let Err(error) = send(core, peer, session, message).await {
@@ -1901,6 +1929,7 @@ pub struct FlowPeerStatus {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FlowLinkStatus {
+    pub caps_lock_sync: bool,
     pub state: &'static str,
     pub attempt: u32,
     pub next_retry_ms: Option<u64>,
@@ -1963,14 +1992,12 @@ pub fn status(core: &Core) -> FlowStatus {
         .lock()
         .map(|s| s.flow.peers.keys().cloned().collect())
         .unwrap_or_default();
-    let network: HashMap<String, (bool, Option<u32>)> = peers
+    let network: HashMap<_, _> = peers
         .into_iter()
-        .map(|peer| {
-            let info = (
-                crate::network::is_connected(core, &peer),
-                crate::network::rtt(core, &peer),
-            );
-            (peer, info)
+        .filter_map(|peer| {
+            let session = crate::network::session(core, &peer).ok()?;
+            let rtt = session.rtt_ms.load(Ordering::Relaxed);
+            Some((peer, (session.protocol, rtt)))
         })
         .collect();
     let now = Instant::now();
@@ -2011,9 +2038,10 @@ pub fn status(core: &Core) -> FlowStatus {
                 f.peers
                     .keys()
                     .map(|id| {
-                        let (connected, rtt) = network.get(id).copied().unwrap_or((false, None));
+                        let info = network.get(id).copied();
+                        let (protocol, rtt) = info.unwrap_or_default();
                         let link = f.links.get(id).cloned().unwrap_or_default();
-                        let state = if connected {
+                        let state = if info.is_some() {
                             "connected"
                         } else if f.remote_closed.contains(id) {
                             "remote_closed"
@@ -2030,7 +2058,8 @@ pub fn status(core: &Core) -> FlowStatus {
                                 state,
                                 attempt: link.attempt,
                                 next_retry_ms: link.retry_in(now).map(|d| d.as_millis() as u64),
-                                rtt_ms: rtt.filter(|_| connected),
+                                rtt_ms: (rtt > 0).then_some(rtt),
+                                caps_lock_sync: protocol >= link::CAPS_LOCK_SYNC,
                                 last_error: link.last_error,
                             },
                         )
@@ -2681,7 +2710,24 @@ mod win {
             }
             Some(Captured::Event(event)) => {
                 if let Some(session) = logic.session {
-                    let _ = tx.send(Captured::Forwarded { session, event });
+                    let caps_lock = match &event {
+                        crate::model::InputEvent::Key { key, down: true }
+                            if !logic.sent_caps_lock || key == "CapsLock" =>
+                        {
+                            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                                GetKeyState, VK_CAPITAL,
+                            };
+                            // The low-level hook runs before Windows updates the toggle bit.
+                            logic.sent_caps_lock = true;
+                            Some(unsafe { GetKeyState(VK_CAPITAL.into()) } & 1 != 0)
+                        }
+                        _ => None,
+                    };
+                    let _ = tx.send(Captured::Forwarded {
+                        session,
+                        event,
+                        caps_lock,
+                    });
                 }
             }
             Some(other) => {
@@ -3907,6 +3953,44 @@ mod tests {
                 now
             ),
             (Verdict::Swallow, None)
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn caps_led_gets_one_real_press_and_a_release_even_after_return() {
+        let mut logic = armed_logic(FlowEdge::Right);
+        let screen = Layout::single(screen());
+        let now = Instant::now();
+        let caps = |down| key(pressed::CAPS_LOCK, false, down);
+        logic.start_forwarding((960, 540));
+        assert_eq!(
+            logic.handle(caps(true), true, true, &screen, now),
+            (Verdict::Pass, None)
+        );
+        assert_eq!(
+            logic.handle(caps(true), false, true, &screen, now),
+            (Verdict::Pass, key_out("CapsLock", true))
+        );
+        assert_eq!(
+            logic.handle(caps(true), false, true, &screen, now),
+            (Verdict::Swallow, None)
+        );
+        assert_eq!(
+            logic.handle(caps(false), false, true, &screen, now),
+            (Verdict::Pass, key_out("CapsLock", false))
+        );
+        logic.handle(caps(true), false, true, &screen, now);
+        assert_eq!(
+            logic.end_forwarding("peer"),
+            vec![InputEvent::Key {
+                key: "CapsLock".into(),
+                down: false,
+            }]
+        );
+        assert_eq!(
+            logic.handle(caps(false), false, false, &screen, now),
+            (Verdict::Pass, None)
         );
     }
 
@@ -5268,6 +5352,7 @@ mod tests {
                     packet:
                         FlowPacket::Input {
                             event: InputEvent::MoveBy { dx, dy },
+                            ..
                         },
                 } if session == token => Some((dx, dy)),
                 _ => None,

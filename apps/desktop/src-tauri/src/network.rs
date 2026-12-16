@@ -427,9 +427,15 @@ fn receive_folder(core: &Core) -> Result<PathBuf, String> {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FlowPacket {
-    Input { event: InputEvent },
+    Input {
+        event: InputEvent,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        caps_lock: Option<bool>,
+    },
     Keepalive,
-    Return { entry: f64 },
+    Return {
+        entry: f64,
+    },
     Stop,
 }
 
@@ -442,7 +448,7 @@ impl FlowPacket {
             };
         }
         match self {
-            Self::Input { event } => Wire::Input { event },
+            Self::Input { event, .. } => Wire::Input { event },
             Self::Keepalive => Wire::InputKeepalive,
             Self::Return { entry } => Wire::FlowReturn { entry },
             Self::Stop => Wire::ControlStop,
@@ -1463,12 +1469,6 @@ pub fn drop_session(core: &Core, id: &str) {
         }
     }
 }
-pub fn rtt(core: &Core, id: &str) -> Option<u32> {
-    session(core, id)
-        .ok()
-        .map(|s| s.rtt_ms.load(Ordering::Relaxed))
-        .filter(|ms| *ms > 0)
-}
 pub fn peer_address(core: &Core, id: &str) -> Option<String> {
     let data = core.data.lock().ok()?;
     data.peers
@@ -1698,7 +1698,15 @@ async fn incoming(
             crate::input::stop_peer(core, &peer.id);
             None
         }
-        Wire::Input { event } => incoming_input(core, peer, None, FlowPacket::Input { event }),
+        Wire::Input { event } => incoming_input(
+            core,
+            peer,
+            None,
+            FlowPacket::Input {
+                event,
+                caps_lock: None,
+            },
+        ),
         Wire::Flow { session, packet } => incoming_input(core, peer, Some(session), packet),
         Wire::FlowStart {
             request,
@@ -1932,7 +1940,9 @@ fn incoming_input(
             }
             return None;
         }
-        FlowPacket::Input { event } => crate::input::receive(core, &peer.id, session, event),
+        FlowPacket::Input { event, caps_lock } => {
+            crate::input::receive(core, &peer.id, session, event, caps_lock)
+        }
         FlowPacket::Keepalive => crate::input::keepalive(core, &peer.id, session).map(|_| None),
     };
     match result {
@@ -2587,8 +2597,13 @@ pub(super) async fn send_flow_on(
     id: &str,
     session: &Session,
     token: Uuid,
-    packet: FlowPacket,
+    mut packet: FlowPacket,
 ) -> Result<(), String> {
+    if session.protocol < crate::link::CAPS_LOCK_SYNC {
+        if let FlowPacket::Input { caps_lock, .. } = &mut packet {
+            *caps_lock = None;
+        }
+    }
     let scoped = (session.protocol >= crate::link::SCOPED_FLOW).then_some(token);
     let slot = tokio::time::timeout(Duration::from_secs(2), session.tx.reserve())
         .await
@@ -3161,6 +3176,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn caps_state_is_scoped_to_supported_visits() {
+        let (_directory, core, peer) = receiving_fixture();
+        let token = Uuid::new_v4();
+        for protocol in [crate::link::PNG_CLIPBOARD, crate::link::CAPS_LOCK_SYNC] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let (cancel, _) = watch::channel(false);
+            let session = Session {
+                protocol,
+                ..Session::new(tx, cancel, Uuid::new_v4())
+            };
+            send_flow_on(
+                &core,
+                &peer.id,
+                &session,
+                token,
+                FlowPacket::Input {
+                    event: InputEvent::Key {
+                        key: "KeyA".into(),
+                        down: true,
+                    },
+                    caps_lock: Some(false),
+                },
+            )
+            .await
+            .unwrap();
+            let json = serde_json::to_value(rx.recv().await.unwrap().message).unwrap();
+            let supported = protocol >= crate::link::CAPS_LOCK_SYNC;
+            assert_eq!(json["packet"].get("caps_lock").is_some(), supported);
+            let Wire::Flow {
+                session,
+                packet: FlowPacket::Input { caps_lock, .. },
+            } = serde_json::from_value(json).unwrap()
+            else {
+                panic!("missing Flow input")
+            };
+            assert_eq!(session, token);
+            assert_eq!(caps_lock, supported.then_some(false));
+        }
+    }
+
+    #[tokio::test]
     async fn flow_starts_use_the_peer_protocol_and_keep_the_legacy_wire_shape() {
         for protocol in [crate::consent::PROTOCOL, crate::link::SCOPED_FLOW] {
             let (tx, mut rx) = mpsc::channel(1);
@@ -3329,6 +3385,7 @@ mod tests {
             Some(Wire::Ack { error: Some(_), .. })
         ));
         let movement = FlowPacket::Input {
+            caps_lock: None,
             event: InputEvent::MoveBy { dx: 100, dy: 0 },
         };
         assert!(
@@ -3343,6 +3400,7 @@ mod tests {
         assert!(incoming_input(&core, &peer, Some(second), FlowPacket::Keepalive).is_none());
         assert!(core.input.lock().unwrap().last_return.is_none());
         let movement = FlowPacket::Input {
+            caps_lock: None,
             event: InputEvent::MoveBy { dx: 100, dy: 0 },
         };
         assert!(
@@ -4100,6 +4158,7 @@ mod tests {
         let releases = (0..8).map(|n| Wire::Flow {
             session: token,
             packet: FlowPacket::Input {
+                caps_lock: None,
                 event: InputEvent::Key {
                     key: format!("Key{}", (b'A' + n) as char),
                     down: false,
@@ -4118,7 +4177,7 @@ mod tests {
             let frame = read_frame(&mut reader).await.unwrap();
             assert!(matches!(
                 decrypt(&mut remote, &frame).unwrap(),
-                Wire::Flow { session, packet: FlowPacket::Input { event: InputEvent::Key { key, down: false } } }
+                Wire::Flow { session, packet: FlowPacket::Input { event: InputEvent::Key { key, down: false }, .. } }
                     if session == token && key == format!("Key{}", (b'A' + n) as char)
             ));
         }
@@ -4275,6 +4334,52 @@ mod tests {
         );
         assert_eq!(core.clipboard.reads(), reads);
         remote.sync().await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn unchanged_picture_benchmark() {
+        use crate::clipboard::Content;
+        let (_directory, core, peer) = receiving_fixture();
+        allow_clipboard(&core);
+        let _remote = connected_session(&core, &peer, crate::link::PROTOCOL).await;
+        let (width, height) = (1920, 1080);
+        let rgba = crate::clipboard::screenshot(width, height);
+        let hash = hash_bytes(&rgba);
+        core.clipboard
+            .write(Content::Image {
+                width,
+                height,
+                rgba,
+            })
+            .await
+            .unwrap();
+        let digest = ClipboardDigest::Image {
+            width,
+            height,
+            hash,
+        };
+        for sequence in [None, core.clipboard.sequence()] {
+            core.clipboard_sync.record(
+                &peer.id,
+                vec![digest.clone()],
+                true,
+                Some((&digest, sequence)),
+            );
+            let reads = core.clipboard.reads();
+            let start = Instant::now();
+            for _ in 0..30 {
+                assert!(!send_clipboard_content(core.clone(), &peer.id, true)
+                    .await
+                    .unwrap());
+            }
+            println!(
+                "1080p identical image, counter={}: {:?} per switch, {} reads",
+                sequence.is_some(),
+                start.elapsed() / 30,
+                core.clipboard.reads() - reads
+            );
+        }
     }
 
     #[tokio::test]

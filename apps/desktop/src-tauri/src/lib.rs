@@ -978,15 +978,6 @@ pub fn run() {
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
             if !background::launched_by_autostart(std::env::args()) {
-                // Lists HID devices while the window loads. The device cache lets one
-                // enumeration run at a time, so the first snapshot waits for this one
-                // instead of starting another. A launch into the tray skips it: by the
-                // time the window opens, the list would be stale anyway.
-                let _ = std::thread::Builder::new()
-                    .name("traplink-device-prewarm".into())
-                    .spawn(|| {
-                        let _ = devices::inventory_cached(false);
-                    });
                 background::show_main(app.handle());
             }
             let directory = app.path().app_data_dir()?;

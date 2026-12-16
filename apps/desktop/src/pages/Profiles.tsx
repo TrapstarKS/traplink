@@ -17,6 +17,7 @@ import type { Intent } from "@/App";
 import { messageFrom, nativeCommand, utf8Length, type Profile, type RemapStatus, type RunningApp } from "@/lib/bridge";
 import { formatTarget, isModifierKey, isSupportedKey, keyLabel, modifiers, mouseSources, parseTarget, sourceLabel, targetLabel, type Modifier, type Target } from "@/lib/keys";
 import type { Desktop } from "@/lib/use-desktop";
+import { useInventory } from "@/lib/use-inventory";
 import { visiblePoll } from "@/lib/visible-poll";
 import { useNow } from "@/lib/use-now";
 import { appVisibility } from "@/lib/app-visibility";
@@ -140,7 +141,7 @@ function ProfileEditor({ desktop, profile, ignored, onSaved, onClose }: { deskto
   const [rows, setRows] = useState<Row[]>(() => (profile?.mappings ?? []).map(mapping => toRow(mapping.from, mapping.to)));
   const [touched, setTouched] = useState(false);
   const [picking, setPicking] = useState(false);
-  const devices = desktop.snapshot?.devices ?? [];
+  const { devices, loading: checkingDevices, error: deviceError } = useInventory(desktop.native);
   const appMissing = scope === "app" && !application.trim();
   const invalid = !name.trim() || appMissing || rows.some(rowInvalid);
 
@@ -164,7 +165,20 @@ function ProfileEditor({ desktop, profile, ignored, onSaved, onClose }: { deskto
           <FieldDescription>Matches only the file name, case-insensitive. The folder is ignored, so updates that install to another folder are still recognized.</FieldDescription>
           {picking ? <RunningApps onPick={exe => { setApplication(exe); setPicking(false); }} /> : null}
         </Field> : null}
-        <Field><FieldLabel htmlFor="profile-device">Device</FieldLabel><Select value={deviceId} onValueChange={setDeviceId}><SelectTrigger id="profile-device"><SelectValue /></SelectTrigger><SelectContent><SelectGroup><SelectItem value="any">Any device</SelectItem>{profile?.deviceId && !devices.some(device => device.id === profile.deviceId) ? <SelectItem value={profile.deviceId}>Device not connected</SelectItem> : null}{devices.map(device => <SelectItem key={device.id} value={device.id}>{device.name}</SelectItem>)}</SelectGroup></SelectContent></Select>{deviceId !== "any" ? <FieldDescription>Windows does not report which keyboard produced each key. Device-specific profiles are saved but not applied.</FieldDescription> : null}</Field>
+        <Field>
+          <FieldLabel htmlFor="profile-device">Device</FieldLabel>
+          <Select value={deviceId} onValueChange={setDeviceId}>
+            <SelectTrigger id="profile-device"><SelectValue /></SelectTrigger>
+            <SelectContent><SelectGroup>
+              <SelectItem value="any">Any device</SelectItem>
+              {deviceId !== "any" && !devices.some(device => device.id === deviceId) ?
+                <SelectItem value={deviceId}>{checkingDevices || deviceError ? "Selected device" : "Device not connected"}</SelectItem> : null}
+              {devices.map(device => <SelectItem key={device.id} value={device.id}>{device.name}</SelectItem>)}
+            </SelectGroup></SelectContent>
+          </Select>
+          {checkingDevices || deviceError ? <FieldDescription role="status">{deviceError ?? "Checking connected devices…"}</FieldDescription> : null}
+          {deviceId !== "any" ? <FieldDescription>Windows does not report which keyboard produced each key. Device-specific profiles are saved but not applied.</FieldDescription> : null}
+        </Field>
       </FieldGroup>
       <div className="mapping-editor">
         <div className="mapping-heading"><div><h3>Mappings</h3><p>Click a source and press the key or mouse button (middle, back or forward). Up to 128 mappings.</p></div><Button type="button" variant="outline" size="sm" disabled={rows.length >= 128} onClick={() => setRows(current => [...current, { from: "", kind: "key", key: "", modifiers: [], raw: "" }])}><Plus data-icon="inline-start" />Add</Button></div>

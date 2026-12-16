@@ -12,15 +12,11 @@ import { Field, FieldContent, FieldDescription, FieldGroup, FieldLabel } from "@
 import { Switch } from "@/components/ui/switch";
 import { BusyIcon, EmptyState, PageHeading, StatusBadge, relativeDate } from "@/components/common";
 import { getBatteryStatus, messageFrom, nativeCommand, type BatteryLevel, type BatteryStatus, type Device, type KeyboardSettings } from "@/lib/bridge";
-import { singleFlight } from "@/lib/single-flight";
-import { visiblePoll } from "@/lib/visible-poll";
+import { useInventory } from "@/lib/use-inventory";
 import type { Desktop } from "@/lib/use-desktop";
 
 /** The last successful readings the app kept for a device, with when they were read. */
 interface DeviceReading { deviceId: string; battery?: BatteryStatus; batteryReadAt?: string; keyboard?: KeyboardSettings; keyboardReadAt?: string }
-
-/** How often the open Devices page checks for connected or removed devices. The check is cheap. */
-const DEVICE_CHECK_MS = 2000;
 
 function DeviceIcon({ device }: { device: Device }) {
   return inputKinds(device).includes("mouse") ? <Mouse /> : <Keyboard />;
@@ -62,14 +58,13 @@ export function Devices({ desktop, onProfiles }: { desktop: Desktop; onProfiles:
   const [, setClock] = useState(0);
   const alive = useRef(true);
   const stopBatch = useRef(false);
-  const allDevices = desktop.snapshot?.devices ?? [];
+  const inventory = useInventory(desktop.native);
+  const allDevices = inventory.devices;
   const listKey = deviceListKey(allDevices);
-  const shownKey = useRef(listKey);
-  shownKey.current = listKey;
   const devices = allDevices.filter(device => inputKinds(device).length > 0);
   const filtered = devices.filter(device => `${displayedName(device)} ${inputKindLabel(device)} ${device.manufacturer ?? ""}`.toLocaleLowerCase("en-US").includes(search.toLocaleLowerCase("en-US")));
   const batteryDevices = devices.filter(canReadBattery);
-  const { native, refresh } = desktop;
+  const { native } = desktop;
   useEffect(() => { alive.current = true; return () => { alive.current = false; stopBatch.current = true; }; }, []);
 
   const loadReadings = useCallback(async () => {
@@ -81,19 +76,6 @@ export function Devices({ desktop, onProfiles }: { desktop: Desktop; onProfiles:
   }, [native]);
   // The backend drops readings of devices that disappear, so reload them with the list.
   useEffect(() => { void loadReadings(); }, [loadReadings, listKey]);
-
-  // Follow plug and unplug while this page is open. The backend answers from its cache unless
-  // the set of HID interfaces changed, so this does not re-enumerate devices every time.
-  useEffect(() => {
-    if (!native) return;
-    const check = singleFlight();
-    return visiblePoll(() => void check(async () => {
-      try {
-        const current = await nativeCommand<Device[]>("get_devices");
-        if (alive.current && deviceListKey(current) !== shownKey.current) await refresh(true);
-      } catch { /* The periodic snapshot reports inventory errors. */ }
-    }), DEVICE_CHECK_MS);
-  }, [native, refresh]);
 
   // Keeps "read 3 minutes ago" current.
   useEffect(() => {
@@ -135,16 +117,19 @@ export function Devices({ desktop, onProfiles }: { desktop: Desktop; onProfiles:
       {native && batteryDevices.length ? batchProgress
         ? <Button variant="outline" aria-label={`Stop reading batteries, ${batchProgress.done} of ${batchProgress.total} read`} onClick={() => { stopBatch.current = true; }}><BusyIcon busy />Stop reading ({batchProgress.done} of {batchProgress.total})</Button>
         : <Button variant="outline" disabled={desktop.loading} onClick={() => void readAllBatteries()}><BatteryMedium data-icon="inline-start" />Read batteries</Button> : null}
-      <Button variant="outline" disabled={!native || desktop.loading || !!desktop.busy} onClick={() => void desktop.refresh(true, { devices: true })}><RefreshCw data-icon="inline-start" />Refresh devices</Button>
+      <Button variant="outline" disabled={!native || inventory.loading || inventory.refreshing || !!desktop.busy} onClick={() => void inventory.scan(true)}>{inventory.refreshing ? <BusyIcon busy /> : <RefreshCw data-icon="inline-start" />}Refresh devices</Button>
     </PageHeading>
     <div className="content-stack">
+      {inventory.error ? <Alert variant="destructive"><AlertTitle>Couldn’t refresh devices</AlertTitle><AlertDescription>{inventory.error}</AlertDescription></Alert> : null}
+      {inventory.loading ? <p role="status" className="flex items-center gap-2"><BusyIcon busy />Checking connected keyboards and mice…</p> : inventory.error && !devices.length ? null : <>
       <div className="list-toolbar"><p>{devices.length} device{devices.length === 1 ? "" : "s"}, with interfaces of the same peripheral grouped. The list updates when you connect or remove a device.</p><Field className="search-field"><FieldLabel htmlFor="device-search"><Search aria-hidden="true" />Search devices</FieldLabel><Input id="device-search" placeholder="Name or manufacturer" value={search} onChange={event => setSearch(event.target.value)} /></Field></div>
       {filtered.length ? <div className="hardware-grid">{filtered.map(device => <Card className="hardware-card" key={device.id}>
         <CardHeader className="hardware-card-header"><div className="hardware-card-meta"><span className="item-icon"><DeviceIcon device={device} /></span><Badge variant="outline">{device.transport || "HID"}</Badge></div><CardTitle>{displayedName(device)}</CardTitle><CardDescription>{inputKindLabel(device)}{device.manufacturer ? `, ${device.manufacturer}` : ""}</CardDescription></CardHeader>
         {device.isLogitech ? <ReadingSummary reading={readings[device.id]} /> : null}
         <CardFooter className="hardware-card-footer"><span className="hardware-id">{device.isLogitech ? "Logitech" : `${device.vendorId.toString(16).padStart(4, "0")}:${device.productId.toString(16).padStart(4, "0")}`}</span><Button variant="outline" size="sm" aria-label={`View details for ${displayedName(device)}`} onClick={() => setSelected(device)}>Details<ArrowRight data-icon="inline-end" /></Button></CardFooter>
       </Card>)}</div> : <Card><CardContent className="pt-6"><EmptyState icon={native ? Usb : ScanLine} title={search ? "No devices found" : native ? "No keyboard or mouse detected" : "Devices are available in the desktop app"} description={search ? "Try another name or manufacturer." : native ? "Connect a keyboard or mouse over USB or Bluetooth. It appears here within a few seconds; if not, refresh the list. A receiver may show the generic name reported by the system." : "The browser cannot access system mice and keyboards. Native features require the desktop app."} /></CardContent></Card>}
-      <Card><CardHeader><div className="card-heading-row"><div><CardTitle>Device settings</CardTitle><CardDescription>Features available for the detected hardware.</CardDescription></div><StatusBadge active={native && desktop.capabilities.hidInventory}>{native && desktop.capabilities.hidInventory ? "System read" : "Desktop app required"}</StatusBadge></div></CardHeader><CardContent><p className="hardware-summary">On supported Logitech keyboards, open the details to check and change Fn behavior. Battery levels are read only when you ask, and the last reading is shown with its time. Applying profiles, DPI, lighting and other buttons is not available yet.</p></CardContent><CardFooter><Button variant="outline" onClick={onProfiles}>View profiles<ArrowRight data-icon="inline-end" /></Button></CardFooter></Card>
+      </>}
+      <Card><CardHeader><div className="card-heading-row"><div><CardTitle>Device settings</CardTitle><CardDescription>Features available for the detected hardware.</CardDescription></div><StatusBadge active={native && desktop.capabilities.hidInventory}>{native && desktop.capabilities.hidInventory ? "System access" : "Desktop app required"}</StatusBadge></div></CardHeader><CardContent><p className="hardware-summary">On supported Logitech keyboards, open the details to check and change Fn behavior. Battery levels are read only when you ask, and the last reading is shown with its time. Applying profiles, DPI, lighting and other buttons is not available yet.</p></CardContent><CardFooter><Button variant="outline" onClick={onProfiles}>View profiles<ArrowRight data-icon="inline-end" /></Button></CardFooter></Card>
     </div>
     {selected ? <DeviceDialog key={selected.id} device={selected} desktop={desktop} reading={readings[selected.id]} onRead={() => void loadReadings()} onClose={() => setSelected(null)} onProfiles={() => { setSelected(null); onProfiles(); }} /> : null}
   </>;

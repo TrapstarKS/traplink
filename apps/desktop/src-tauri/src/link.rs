@@ -4,7 +4,9 @@ pub const SCOPED_FLOW: u32 = 4;
 pub const RICH_CLIPBOARD: u32 = 5;
 /// Copied pictures travel as PNG instead of raw RGBA.
 pub const PNG_CLIPBOARD: u32 = 6;
-pub const PROTOCOL: u32 = PNG_CLIPBOARD;
+/// Windows sends its toggle bit with Flow keys for the Mac injector.
+pub const CAPS_LOCK_SYNC: u32 = 7;
+pub const PROTOCOL: u32 = CAPS_LOCK_SYNC;
 pub const PROBING: u32 = 2;
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 pub const TIE_BREAK: Duration = Duration::from_millis(1500);

@@ -1,5 +1,5 @@
 pub const MODIFIER_IDS: [u32; 8] = [0x2A, 0x36, 0x1D, 0x11D, 0x38, 0x138, 0x15B, 0x15C];
-const CAPS_LOCK: u32 = 0x3A;
+pub const CAPS_LOCK: u32 = 0x3A;
 
 /// Whether the auto-repeat of a key held on the other computer is sent
 /// there. Injected keys do not repeat by themselves. Modifiers and Caps Lock
@@ -52,10 +52,16 @@ impl KeySet {
         }
     }
     pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
-        self.0.iter().enumerate().flat_map(|(word, bits)| {
-            (0..64)
-                .filter(move |bit| bits & (1u64 << bit) != 0)
-                .map(move |bit| Self::id(word * 64 + bit))
+        self.0.iter().enumerate().flat_map(|(word, &bits)| {
+            let mut remaining = bits;
+            std::iter::from_fn(move || {
+                if remaining == 0 {
+                    return None;
+                }
+                let bit = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                Some(Self::id(word * 64 + bit))
+            })
         })
     }
 }
