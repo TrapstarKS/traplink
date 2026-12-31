@@ -239,17 +239,20 @@ async fn apply_settings(
     mut settings: Settings,
     base: Option<Settings>,
 ) -> Result<(), String> {
-    let merged = {
+    let (merged, stored_start) = {
         let data = core.data.lock().map_err(|_| "Settings lock unavailable.")?;
         // A stored name that predates the shared rule stays usable until the user edits it.
         // An unchanged name from the base snapshot is fine too: the merge keeps the stored one.
         let mut previous = vec![data.settings.device_name.as_str()];
         previous.extend(base.as_ref().map(|base| base.device_name.as_str()));
         settings.device_name = model::accept_device_name(&settings.device_name, &previous)?;
-        resolve_settings(&data.settings, &settings, base.as_ref())
+        (
+            resolve_settings(&data.settings, &settings, base.as_ref()),
+            data.settings.start_on_login,
+        )
     };
     merged.validate()?;
-    let start_on_login = background::set_autostart(app, merged.start_on_login)?;
+    let start_on_login = background::save_autostart(app, stored_start, merged.start_on_login)?;
     ensure_emergency_shortcut(app, merged.input_enabled)?;
     save_and_apply_settings(core, settings, base, start_on_login).await
 }
@@ -979,10 +982,13 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .setup(|app| {
-            if !background::launched_by_autostart(std::env::args()) {
+            let directory = app.path().app_data_dir()?;
+            let version = app.package_info().version.to_string();
+            if background::first_start_of(&version, &directory)
+                || !background::launched_by_autostart(std::env::args())
+            {
                 background::show_main(app.handle());
             }
-            let directory = app.path().app_data_dir()?;
             let downloads = app
                 .path()
                 .download_dir()
@@ -1001,7 +1007,9 @@ pub fn run() {
                 }
             };
             app.manage(core.clone());
-            sync_start_on_login(&core, background::autostart_enabled(app.handle()));
+            if let Ok(enabled) = background::autostart_enabled(app.handle()) {
+                sync_start_on_login(&core, enabled);
+            }
             restore_input_on_launch(app.handle(), &core);
             background::install_tray(app.handle(), core.clone())?;
             let handle = app.handle().clone();
@@ -1108,18 +1116,23 @@ pub fn run() {
         .run(on_run_event);
 }
 
-#[cfg(target_os = "macos")]
 fn on_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
-    if let tauri::RunEvent::Reopen {
-        has_visible_windows: false,
-        ..
-    } = event
-    {
-        background::show_main(app);
+    match event {
+        // Quit in the Mac's app menu and in the Dock closes no window first.
+        tauri::RunEvent::Exit => {
+            if let Some(core) = app.try_state::<Arc<Core>>() {
+                release_on_exit(&core);
+                input::drain_injected(&core.input);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        tauri::RunEvent::Reopen {
+            has_visible_windows: false,
+            ..
+        } => background::show_main(app),
+        _ => {}
     }
 }
-#[cfg(not(target_os = "macos"))]
-fn on_run_event(_app: &tauri::AppHandle, _event: tauri::RunEvent) {}
 
 #[cfg(test)]
 mod tests {

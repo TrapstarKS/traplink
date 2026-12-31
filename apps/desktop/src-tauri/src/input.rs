@@ -50,6 +50,16 @@ impl InputState {
         }
     }
 }
+/// Waits until macOS has taken the last key and button releases. It drops the
+/// ones still on their way when the process ends.
+pub fn drain_injected(state: &std::sync::Mutex<InputState>) {
+    #[cfg(target_os = "macos")]
+    if let Ok(mut state) = state.lock() {
+        drop(state.idle_injector.take());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = state;
+}
 impl Drop for InputState {
     fn drop(&mut self) {
         self.finish_receiving();
