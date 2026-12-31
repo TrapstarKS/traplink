@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Monitor, MonitorSmartphone, RefreshCw, SlidersHorizontal } from "lucide-react";
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, ClipboardCheck, ClipboardX, Monitor, MonitorSmartphone, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { toast } from "sonner";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -10,7 +10,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
-import { ConfirmDialog, Disclosure } from "@/components/common";
+import { ConfirmDialog, Disclosure, relativeDate } from "@/components/common";
 import { MacPermissionAlert } from "@/components/MacPermissionAlert";
 import { messageFrom, nativeAvailable, nativeCommand, type ConnectedPeer, type DesktopSnapshot } from "@/lib/bridge";
 import { allowLocally, askPeerForInput, macPermissionPanes, type MacPane, type PeerFeature } from "@/lib/permissions";
@@ -27,7 +27,9 @@ export interface FlowLinkStatus { state: FlowLinkState; attempt: number; nextRet
 export interface FlowCaptureStatus { installed: boolean; reinstalls: number; lastReinstallAgoMs?: number | null; reason?: "removed" | "repair" | null }
 export interface FlowError { code: string; peer?: string | null; detail: string }
 interface FlowTiming { peer: string; elapsedMs: number }
-export interface FlowStatus { supported: boolean; reason?: string | null; peers: Record<string, FlowPeerStatus>; saved?: Record<string, FlowPeerStatus>; connecting?: string | null; forwarding?: string | null; lastError?: FlowError | null; links?: Record<string, FlowLinkStatus>; capture?: FlowCaptureStatus | null; lastHandoff?: FlowTiming | null; lastReturn?: FlowTiming | null }
+/** The last copy a switch moved between this computer and another. Never holds content or file names. */
+export interface FlowCopyStatus { direction: "sent" | "received"; state: "waiting" | "sending" | "delivered" | "kept" | "failed"; content?: "text" | "picture" | "files" | null; reason?: string | null; agoMs: number }
+export interface FlowStatus { supported: boolean; reason?: string | null; peers: Record<string, FlowPeerStatus>; saved?: Record<string, FlowPeerStatus>; connecting?: string | null; forwarding?: string | null; lastError?: FlowError | null; links?: Record<string, FlowLinkStatus>; capture?: FlowCaptureStatus | null; lastHandoff?: FlowTiming | null; lastReturn?: FlowTiming | null; copies?: Record<string, FlowCopyStatus> }
 
 const isMac = typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
 
@@ -58,6 +60,20 @@ export function flowStatusLine(peerName: string, connected: boolean, active: boo
   if (capture && !capture.installed) return { label: "Capture stopped", variant: "destructive" };
   if (capture?.lastReinstallAgoMs != null && capture.lastReinstallAgoMs < RECENT_REINSTALL_MS) return { label: "Capture reinstalled", variant: "secondary" };
   return { label: "Ready", variant: "secondary" };
+}
+
+const copied = { text: "Text", picture: "Picture", files: "Files" } as const;
+
+/** Whether the last copy arrived, or why it did not and what to do about it. */
+function LastCopy({ copy, peerName }: { copy: FlowCopyStatus; peerName: string }) {
+  const what = copy.content ? copied[copy.content] : null;
+  const sent = copy.direction === "sent";
+  if (copy.state === "failed") return <Alert><ClipboardX /><AlertTitle>{sent ? `The last copy didn't reach ${peerName}` : `The last copy from ${peerName} didn't arrive`}</AlertTitle><AlertDescription>{messageFrom(copy.reason)}</AlertDescription></Alert>;
+  if (copy.state === "sending") return <p className="flow-copy"><Spinner />Sending {what?.toLowerCase() ?? "the copy"} to {peerName}…</p>;
+  if (copy.state === "waiting") return <p className="flow-copy"><Spinner />The copy for {peerName} is waiting. {messageFrom(copy.reason)}</p>;
+  const when = relativeDate(new Date(Date.now() - copy.agoMs).toISOString());
+  if (copy.state === "kept") return <p className="flow-copy"><ClipboardCheck aria-hidden="true" />{peerName} kept its own newer copy, {when}.</p>;
+  return <p className="flow-copy"><ClipboardCheck aria-hidden="true" />{what ?? "The last copy"} arrived {sent ? `on ${peerName}` : `here from ${peerName}`}, {when}.</p>;
 }
 
 const defaults: FlowPeerStatus = { edge: "right", mode: "edge", delayMs: 250, blockWhileButton: true, clipboard: false };
@@ -107,11 +123,14 @@ export function FlowControl({ peer, peers, available, clipboardSupported, clipbo
     return () => { mounted.current = false; revision.current += 1; stopPoll(); };
   }, [refresh]);
   const armed = !!active;
-  useEffect(() => { if (current) setDraft(current); }, [armed, current?.edge, current?.mode, current?.delayMs, current?.blockWhileButton, current?.clipboard]);
+  useEffect(() => { if (current) setDraft(current); }, [armed, current?.edge, current?.mode, current?.delayMs, current?.blockWhileButton]);
+  // Changing the clipboard choice while Flow is paused saves only that, so keep an edge picked but not used yet.
+  useEffect(() => { if (current) setDraft(draft => ({ ...draft, clipboard: current.clipboard })); }, [current?.clipboard]);
 
   function fail(error: unknown) {
-    if (!mounted.current) return;
     const text = messageFrom(error);
+    // The panel is closed, so a toast is the only place left to say it.
+    if (!mounted.current) { toast.error(text); return; }
     const panes = macPermissionPanes(text);
     if (panes) setMacPanes(panes); else { setActionError(text); toast.error(text); }
   }
@@ -152,11 +171,16 @@ export function FlowControl({ peer, peers, available, clipboardSupported, clipbo
       setWaiting(true);
       let answer: "granted" | "outdated";
       try { answer = await askPeerForInput(peer.id, true); } finally { if (mounted.current) setWaiting(false); }
-      if (!mounted.current) return;
+      // Turning Flow on also lets the other computer control this one, so it does not go on behind a closed panel.
+      const unfinished = () => {
+        if (!mounted.current) toast.info(`Flow with ${peer.name} is still off. Open Manage for ${peer.name} and turn it on to finish.`);
+        return !mounted.current;
+      };
+      if (unfinished()) return;
       const notice = await allowLocally(peer.id, turnOnFeatures());
       if (notice && mounted.current) toast.warning(notice);
       await onPermissionsChanged();
-      if (!mounted.current) return;
+      if (unfinished()) return;
       setStatus(await send(true, draft));
       if (answer === "outdated") toast.info(`Flow is on. Allow mouse and keyboard for this computer in the older TrapLink on ${peer.name}.`);
       else toast.success(`Flow is on with ${peer.name}.`);
@@ -229,6 +253,7 @@ export function FlowControl({ peer, peers, available, clipboardSupported, clipbo
   const latency = link?.state === "connected" && link.rttMs != null ? link.rttMs : null;
   const handoff = status?.lastHandoff?.peer === peer.id ? status.lastHandoff.elapsedMs : null;
   const lastReturn = status?.lastReturn?.peer === peer.id ? status.lastReturn.elapsedMs : null;
+  const lastCopy = readError ? undefined : status?.copies?.[peer.id];
   const elapsed = (ms: number) => ms < 1 ? "<1 ms" : `${ms} ms`;
   const shortcut = isMac ? <><Kbd>Control</Kbd> + <Kbd>Option</Kbd> + <Kbd>Esc</Kbd></> : <><Kbd>Ctrl</Kbd> + <Kbd>Alt</Kbd> + <Kbd>Esc</Kbd></>;
   const connected = link ? link.state === "connected" : peer.connected;
@@ -302,6 +327,7 @@ export function FlowControl({ peer, peers, available, clipboardSupported, clipbo
       </FieldContent>
       <Switch id={`flow-clipboard-${peer.id}`} aria-describedby={`flow-clipboard-help-${peer.id}`} checked={draft.clipboard} disabled={controlsDisabled || !clipboardSupported} onCheckedChange={value => void change({ clipboard: value })} />
     </Field>
+    {lastCopy ? <LastCopy copy={lastCopy} peerName={peer.name} /> : null}
     <FieldGroup className="flow-settings">
       <Field data-disabled={controlsDisabled}>
         <FieldTitle id={`flow-edge-label-${peer.id}`}>Edge of this screen</FieldTitle>

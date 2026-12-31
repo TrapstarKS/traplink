@@ -291,7 +291,10 @@ function PeerDialog({ desktop, peer, onClose }: { desktop: Desktop; peer: Connec
     files: "Send and receive files.",
     input: `${peer.name} can control this computer.`,
   };
-  return <><Dialog open onOpenChange={value => { if (!value) onClose(); }}><DialogContent className="peer-dialog"
+  return <><Dialog open onOpenChange={value => { if (!value) onClose(); }}><DialogContent className="peer-dialog" onEscapeKeyDown={event => {
+    // Escape in the manual control pane only stops control.
+    if (document.activeElement?.getAttribute("role") === "application") event.preventDefault();
+  }}
     onOpenAutoFocus={() => { opener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null; }}
     onCloseAutoFocus={event => { event.preventDefault(); if (opener.current?.isConnected) opener.current.focus(); else document.getElementById("main-content")?.focus(); }}>
     <DialogHeader className="peer-dialog-header">

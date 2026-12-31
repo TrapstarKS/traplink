@@ -5,6 +5,18 @@ export type VisibilitySource = EventTarget & { readonly hidden: boolean };
 
 type DocumentLike = EventTarget & { readonly hidden: boolean; hasFocus(): boolean };
 
+/** Runs `action` now, or as soon as the window is shown, unless `signal` aborts first. */
+export function whenVisible(source: VisibilitySource, action: () => void, signal: AbortSignal) {
+  if (signal.aborted) return;
+  if (!source.hidden) { action(); return; }
+  const shown = () => {
+    if (source.hidden) return;
+    source.removeEventListener("visibilitychange", shown);
+    action();
+  };
+  source.addEventListener("visibilitychange", shown, { signal });
+}
+
 class CombinedVisibility extends EventTarget {
   constructor(private readonly read: () => boolean, readonly dispose: () => void) { super(); }
   get hidden() { return this.read(); }

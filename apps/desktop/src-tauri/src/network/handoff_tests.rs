@@ -123,6 +123,45 @@ async fn one_late_copy_is_enough_in_both_directions() {
     disconnect(&a, &b_id).unwrap();
 }
 
+/// A clipboard paused in Preferences keeps nobody from moving the edge.
+#[tokio::test]
+async fn the_edge_can_change_while_the_clipboard_is_paused() {
+    let a_dir = tempfile::tempdir().unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let (a, _, _b, b_id) = paired(a_dir.path(), b_dir.path()).await;
+    let allow_clipboard = |allowed: bool| {
+        let mut data = a.data.lock().unwrap();
+        data.settings.input_enabled = true;
+        data.settings.clipboard_enabled = allowed;
+        data.peers[0].peer.permissions.input = true;
+        data.peers[0].peer.permissions.clipboard = true;
+    };
+    let configure = |edge, clipboard| {
+        let (a, b_id) = (a.clone(), b_id.clone());
+        async move {
+            let mode = crate::model::FlowMode::Edge;
+            crate::flow::configure(&a, &b_id, true, edge, mode, 0, true, clipboard).await
+        }
+    };
+    allow_clipboard(true);
+    configure(FlowEdge::Right, true).await.unwrap();
+    allow_clipboard(false);
+    let status = configure(FlowEdge::Left, true).await.unwrap();
+    assert_eq!(status.peers[&b_id].edge, FlowEdge::Left);
+    assert!(
+        status.peers[&b_id].clipboard,
+        "on again with the permission"
+    );
+    // Turning it on is another matter.
+    configure(FlowEdge::Left, false).await.unwrap();
+    let error = configure(FlowEdge::Left, true).await.err().unwrap();
+    assert!(
+        error.contains("turn on Clipboard in Preferences"),
+        "{error}"
+    );
+    disconnect(&a, &b_id).unwrap();
+}
+
 #[tokio::test]
 async fn rapid_handoffs_over_an_authenticated_link() {
     let a_dir = tempfile::tempdir().unwrap();

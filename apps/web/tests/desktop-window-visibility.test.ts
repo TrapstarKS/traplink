@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { windowAwareVisibility } from '../../desktop/src/lib/window-visibility';
+import { whenVisible, windowAwareVisibility } from '../../desktop/src/lib/window-visibility';
 import { setDefaultVisibility, visiblePoll } from '../../desktop/src/lib/visible-poll';
 
 class FakeDocument extends EventTarget {
@@ -97,5 +97,35 @@ describe('windowAwareVisibility', () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(source.hidden).toBe(false);
     source.dispose();
+  });
+});
+
+describe('whenVisible', () => {
+  class Source extends EventTarget {
+    constructor(public hidden: boolean) { super(); }
+    set(hidden: boolean) { this.hidden = hidden; this.dispatchEvent(new Event('visibilitychange')); }
+  }
+
+  it('waits for the window to be shown and then acts once', () => {
+    const source = new Source(true);
+    const action = vi.fn();
+    whenVisible(source, action, new AbortController().signal);
+    source.dispatchEvent(new Event('visibilitychange'));
+    expect(action).not.toHaveBeenCalled();
+    source.set(false); source.set(true); source.set(false);
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
+  it('acts at once in a visible window and never after an abort', () => {
+    const action = vi.fn();
+    whenVisible(new Source(false), action, new AbortController().signal);
+    expect(action).toHaveBeenCalledTimes(1);
+    const source = new Source(true);
+    const owner = new AbortController();
+    whenVisible(source, action, owner.signal);
+    owner.abort();
+    source.set(false);
+    whenVisible(new Source(false), action, owner.signal);
+    expect(action).toHaveBeenCalledTimes(1);
   });
 });

@@ -2140,10 +2140,14 @@ fn arm(core: &Arc<Core>, peer: &str, config: FlowConfig, restoring: bool) -> Res
     if !connected && !restoring {
         return Err("Connect to this computer before turning on Flow.".into());
     }
-    if !restoring && config.clipboard && !crate::network::clipboard_permitted(core, peer) {
-        return Err("To copy and paste between computers, turn on clipboard sharing in Settings and allow it for this computer.".into());
-    }
+    let may_share = crate::network::clipboard_permitted(core, peer);
     let mut state = core.input.lock().map_err(|_| "Input lock unavailable.")?;
+    // Turning sharing on needs the permission. A setup that already shares is
+    // only paused without it, so its edge can still change.
+    let shared = state.flow.peers.get(peer).is_some_and(|c| c.clipboard);
+    if config.clipboard && !restoring && !shared && !may_share {
+        return Err("To copy and paste between computers, turn on Clipboard in Preferences and allow it for this computer in Permissions.".into());
+    }
     if state
         .flow
         .peers
