@@ -1,6 +1,8 @@
 //! The copy made last wins, whatever arrives first. Several computers with
 //! real sessions between them, and one pointer that goes from one to another.
-use super::super::follow::{control_arrived, follow};
+#[cfg(target_os = "linux")]
+use super::super::follow::describe;
+use super::super::follow::{control_arrived, copy_here, follow, replaced};
 use super::*;
 use crate::{clipboard::Content, flow::SwitchEvent};
 
@@ -96,31 +98,80 @@ impl Lan {
     }
     /// The pointer of `a` goes to `b`, in the order a confirmed start has.
     fn go(&self, a: usize, b: usize) -> Uuid {
+        let (from, id) = (&self.cores[a], &self.peers[b].id);
+        let token = self.start(a, b, true);
+        let confirmed = SwitchEvent::Started {
+            peer: id.clone(),
+            ok: true,
+        };
+        let mut state = from.input.lock().unwrap();
+        assert!(state.flow.switch.apply(confirmed));
+        drop(state);
+        follow_clipboard(from.clone(), id.clone(), Departure::Visit(token));
+        token
+    }
+    /// `b` took in the pointer of `a`, which has not heard of that yet.
+    fn start(&self, a: usize, b: usize, clipboard: bool) -> Uuid {
         let (from, to, id) = (&self.cores[a], &self.cores[b], &self.peers[b].id);
-        let stay = from.clipboard_follow.set_off();
         let link = session(from, id).unwrap();
         let config =
-            crate::flow::FlowConfig::new(FlowEdge::Right, FlowMode::Edge, 0, true, true).unwrap();
+            crate::flow::FlowConfig::new(FlowEdge::Right, FlowMode::Edge, 0, true, clipboard);
+        let config = config.unwrap();
         let token = {
             let mut state = from.input.lock().unwrap();
             state.flow.peers.insert(id.clone(), config);
-            let token = state
+            let begun = state
                 .flow
-                .begin_switch(id, config.edge, Instant::now(), link)
-                .unwrap();
-            assert!(state.flow.switch.apply(SwitchEvent::Started {
-                peer: id.clone(),
-                ok: true,
-            }));
-            token
+                .begin_switch(id, config.edge, Instant::now(), link);
+            begun.unwrap()
         };
+        let stay = set_off(from, id, token);
+        // Elsewhere this would inject real input.
+        #[cfg(target_os = "linux")]
+        to.input
+            .lock()
+            .unwrap()
+            .host(&self.peers[a].id, token, clipboard);
         control_arrived(to, &self.peers[a].id, Some(token), stay);
-        follow_clipboard(from.clone(), id.clone(), Departure::Visit(token));
         token
+    }
+    /// The pointer touches the edge and is gone again before `b` confirms.
+    #[cfg(target_os = "linux")]
+    async fn brush(&self, a: usize, b: usize) {
+        let (from, id) = (&self.cores[a], &self.peers[b].id);
+        let token = self.start(a, b, true);
+        crate::flow::session_ended(&mut from.input.lock().unwrap().flow, id);
+        stay_ended(from);
+        try_send(from, id, FlowPacket::Stop.into_wire(Some(token)));
+        self.nobody_visits(b).await;
+    }
+    #[cfg(target_os = "linux")]
+    async fn nobody_visits(&self, at: usize) {
+        let gone = || !self.cores[at].input.lock().unwrap().busy();
+        assert!(within(Duration::from_secs(3), gone).await);
+    }
+    /// The connection drops, and Flow makes a new one.
+    async fn lose(&self, a: usize, b: usize) {
+        for (at, peer) in [(a, b), (b, a)] {
+            drop_session(&self.cores[at], &self.peers[peer].id);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        self.link(a, b).await;
+    }
+    /// Visits `b` from `a` and comes back. What each of them has by then.
+    async fn both_have(&self, a: usize, b: usize) -> (String, String) {
+        let visit = self.go(a, b);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let there = clip(&self.cores[b]);
+        self.back(a, b, visit).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        (there, clip(&self.cores[a]))
     }
     /// Back over the edge: `b` sends its return and starts following.
     async fn back(&self, a: usize, b: usize, token: Uuid) {
         let (from, to) = (&self.cores[a], &self.cores[b]);
+        #[cfg(target_os = "linux")]
+        to.input.lock().unwrap().guest_returns();
         let back = FlowPacket::Return { entry: 0.5 }.into_wire(Some(token));
         try_send(to, &self.peers[a].id, back);
         follow_clipboard(to.clone(), self.peers[a].id.clone(), Departure::Return);
@@ -141,12 +192,13 @@ async fn a_late_copy_survives_a_slow_delivery_of_the_one_before() {
     allow_clipboard(&core);
     let mut remote = connected_session(&core, &peer, crate::link::PROTOCOL).await;
     copy(&core, "copied an hour ago").await;
+    control_arrived(&core, &peer.id, None, Some(Stay::of_another(1)));
     // 9.8 of the 10 seconds are gone; the delivery takes the rest and more.
     let left = Instant::now() - Duration::from_millis(9_800);
-    core.clipboard_follow.pass_on().unwrap();
+    let epoch = core.clipboard_follow.pass_on().unwrap();
     tokio::spawn({
         let (core, id) = (core.clone(), peer.id.clone());
-        async move { follow(&core, &id, Departure::Return, 1, left).await }
+        async move { follow(&core, &id, Departure::Return, epoch, left).await }
     });
     let Some(Wire::Clipboard { request, .. }) = remote.next().await else {
         panic!("expected the clipboard text");
@@ -501,4 +553,336 @@ async fn the_last_copy_wins_however_the_pointer_wanders() {
     while let Some(wrong) = walks.join_next().await {
         assert_eq!(wrong.unwrap(), None);
     }
+}
+
+/// A lost connection brings control home at once. What is copied there then is
+/// newer than what the pointer copied just before.
+#[tokio::test]
+async fn a_copy_made_after_a_lost_connection_comes_along() {
+    let lan = Lan::new(2).await;
+    let (a, b) = (&lan.cores[0], &lan.cores[1]);
+    copy(a, "old").await;
+    lan.go(0, 1);
+    assert!(within(Duration::from_secs(3), || clip(b) == "old").await);
+    copy(b, "y, copied during the visit").await;
+    lan.lose(0, 1).await;
+    copy(a, "x").await;
+    assert_eq!(lan.both_have(0, 1).await, ("x".into(), "x".into()));
+}
+
+/// The same when Flow between the two does not share the clipboard, so that
+/// nothing follows the visit. Another computer can still bring the copy.
+#[tokio::test]
+async fn a_lost_visit_without_the_clipboard_counts_too() {
+    let lan = Lan::new(2).await;
+    let (a, b) = (&lan.cores[0], &lan.cores[1]);
+    let confirmed = SwitchEvent::Started {
+        peer: lan.peers[1].id.clone(),
+        ok: true,
+    };
+    lan.start(0, 1, false);
+    assert!(a.input.lock().unwrap().flow.switch.apply(confirmed));
+    copy(b, "y, copied during the visit").await;
+    lan.lose(0, 1).await;
+    copy(a, "x").await;
+    assert_eq!(lan.both_have(0, 1).await, ("x".into(), "x".into()));
+}
+
+/// Y was copied on B, whose app is slow. Back home the pointer touches the
+/// edge once more and is pulled back, and Y arrives. X is copied after that.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_copy_made_after_a_switch_that_was_called_off_comes_along() {
+    let lan = Lan::new(2).await;
+    let (a, b) = (&lan.cores[0], &lan.cores[1]);
+    copy(a, "old").await;
+    let visit = lan.go(0, 1);
+    assert!(within(Duration::from_secs(3), || clip(b) == "old").await);
+    lan.back(0, 1, visit).await;
+    lan.brush(0, 1).await;
+    copy(b, "y").await;
+    assert!(within(Duration::from_secs(3), || clip(a) == "y").await);
+    copy(a, "x").await;
+    assert_eq!(lan.both_have(0, 1).await, ("x".into(), "x".into()));
+}
+
+/// Both computers have a mouse. The connection dropped while the pointer of A
+/// was on B. Much later W is copied on B, and B's own pointer takes it to A.
+#[tokio::test]
+async fn a_copy_made_long_after_a_lost_visit_goes_with_the_own_pointer() {
+    let lan = Lan::new(2).await;
+    let (a, b) = (&lan.cores[0], &lan.cores[1]);
+    copy(a, "old").await;
+    lan.go(0, 1);
+    assert!(within(Duration::from_secs(3), || clip(b) == "old").await);
+    lan.lose(0, 1).await;
+    copy(a, "x").await;
+    b.clipboard_follow.long_after_the_guest();
+    copy(b, "w").await;
+    lan.go(1, 0);
+    assert!(within(Duration::from_secs(3), || clip(a) == "w").await);
+}
+
+/// Flow from A to B does not share the clipboard, but from B to A it does.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_visit_without_the_clipboard_does_not_claim_later_copies() {
+    let lan = Lan::new(2).await;
+    let (a, b) = (&lan.cores[0], &lan.cores[1]);
+    copy(b, "old").await;
+    let token = lan.start(0, 1, false);
+    crate::flow::session_ended(&mut a.input.lock().unwrap().flow, &lan.peers[1].id);
+    control_came_home(a);
+    try_send(a, &lan.peers[1].id, FlowPacket::Stop.into_wire(Some(token)));
+    lan.nobody_visits(1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    copy(a, "x").await;
+    b.clipboard_follow.long_after_the_guest();
+    copy(b, "w").await;
+    lan.go(1, 0);
+    assert!(within(Duration::from_secs(3), || clip(a) == "w").await);
+}
+
+/// The pointer of A left without a word, for example because A froze. B only
+/// looks at its clipboard again much later.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_guest_is_gone_from_the_moment_it_left() {
+    let lan = Lan::new(2).await;
+    let b = &lan.cores[1];
+    copy(b, "old").await;
+    lan.start(0, 1, true);
+    crate::input::stop_all(b);
+    let left = Instant::now() - Duration::from_secs(11);
+    b.input.lock().unwrap().hosted_until = Some(left);
+    copy(b, "w").await;
+    let counter = b.clipboard.sequence().unwrap();
+    copy_here(b);
+    let share = describe(b, &lan.peers[0].id, Departure::Return, counter);
+    assert!(share.unwrap().found, "it counts as copied by the guest");
+}
+
+/// Something changes A's clipboard while the pointer is on B, like a password
+/// manager that clears the password after a while. The copy from B is newer.
+#[tokio::test]
+async fn a_change_at_home_during_a_visit_is_older_than_the_copy_brought_home() {
+    let lan = Lan::new(2).await;
+    let (a, b) = (&lan.cores[0], &lan.cores[1]);
+    copy(a, "secret").await;
+    let visit = lan.go(0, 1);
+    assert!(within(Duration::from_secs(3), || clip(b) == "secret").await);
+    // Nothing looks for late copies any more after a while.
+    a.clipboard_follow.pass_on();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    copy(a, " ").await;
+    copy(b, "y").await;
+    lan.back(0, 1, visit).await;
+    assert!(within(Duration::from_secs(3), || clip(a) == "y").await);
+}
+
+/// Files on `core`'s clipboard from other computers.
+fn received_files(core: &Core) -> usize {
+    let folder = std::fs::read_dir(receive_folder(core).unwrap());
+    let names = folder.into_iter().flatten().flatten();
+    names
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("Clipboard-")
+        })
+        .count()
+}
+
+/// A report went to B and was edited since. B takes no files any more, which
+/// is said once and not over and over.
+#[tokio::test]
+async fn an_edited_file_that_is_refused_is_not_offered_without_end() {
+    let lan = Lan::new(2).await;
+    let (a, b) = (&lan.cores[0], &lan.cores[1]);
+    let report = lan.directories[0].path().join("report.txt");
+    std::fs::write(&report, b"first").unwrap();
+    a.clipboard
+        .offer(vec![Content::Files(vec![report.clone()])]);
+    let visit = lan.go(0, 1);
+    assert!(within(Duration::from_secs(3), || received_files(b) > 0).await);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lan.back(0, 1, visit).await;
+    std::fs::write(&report, b"edited since").unwrap();
+    b.data.lock().unwrap().peers[0].peer.permissions.files = false;
+    lan.go(0, 1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let before = a.clipboard.reads();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(a.clipboard.reads(), before, "it is offered again");
+}
+
+/// The copied file is a log that its program goes on writing to.
+#[tokio::test]
+async fn a_copied_file_that_keeps_growing_is_sent_once_per_switch() {
+    let lan = Lan::new(2).await;
+    let (a, b) = (&lan.cores[0], &lan.cores[1]);
+    let path = lan.directories[0].path().join("log.txt");
+    std::fs::write(&path, b"first").unwrap();
+    a.clipboard.offer(vec![Content::Files(vec![path.clone()])]);
+    let writer = tokio::spawn(async move {
+        loop {
+            use std::io::Write;
+            let log = std::fs::OpenOptions::new().append(true).open(&path);
+            writeln!(log.unwrap(), "more").unwrap();
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    let visit = lan.go(0, 1);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    lan.back(0, 1, visit).await;
+    let first = received_files(b);
+    lan.go(0, 1);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    writer.abort();
+    assert_eq!((first, received_files(b)), (1, 2));
+}
+
+/// The delivery of Y takes long. In the meantime somebody who uses B itself
+/// copies W there, which neither ends the delivery nor goes along.
+#[tokio::test]
+async fn someone_elses_copy_does_not_replace_the_one_on_its_way() {
+    let (_directory, core, peer) = receiving_fixture();
+    allow_clipboard(&core);
+    let mut remote = connected_session(&core, &peer, crate::link::PROTOCOL).await;
+    let guest = Stay::of_another(1);
+    control_arrived(&core, &peer.id, None, Some(guest));
+    copy(&core, "y").await;
+    // 9.8 of the 10 seconds for late copies are gone.
+    let left = Instant::now() - Duration::from_millis(9_800);
+    let epoch = core.clipboard_follow.pass_on().unwrap();
+    tokio::spawn({
+        let (core, id) = (core.clone(), peer.id.clone());
+        async move { follow(&core, &id, Departure::Return, epoch, left).await }
+    });
+    let Some(Wire::Clipboard { request, share, .. }) = remote.next().await else {
+        panic!("expected the clipboard text");
+    };
+    core.clipboard_follow.long_after_the_guest();
+    copy(&core, "w, private").await;
+    assert!(!replaced(&core, &peer.id, share.unwrap()));
+    // What B had before still makes way for the copy that the pointer made.
+    let had_before = Stay::of_another(1).copy(1).unwrap();
+    assert!(replaced(&core, &peer.id, had_before));
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    remote
+        .send(Wire::Ack {
+            request,
+            error: None,
+        })
+        .await;
+    let next = tokio::time::timeout(Duration::from_millis(500), remote.next()).await;
+    assert!(next.is_err(), "the private copy went along");
+}
+
+/// The write of Y1 is done, but its task has not run since. The write of Y2
+/// waited for that one and comes next.
+#[tokio::test]
+async fn two_copies_that_land_together_keep_their_order() {
+    let lan = Lan::new(3).await;
+    let (a, b, c) = (&lan.cores[0], &lan.peers[1].id, &lan.peers[2].id);
+    copy(a, "old").await;
+    let pointer = Uuid::new_v4();
+    let arriving = Arriving {
+        share: Stay::by(pointer, 2).copy(1),
+        started: copy_here(a),
+    };
+    let writing = a.clipboard_follow.write().await;
+    copy(a, "y1").await;
+    let counter = a.clipboard.sequence();
+    let (result, ()) = tokio::join!(
+        write_copy(a, c, ClipboardFormat::Text, text("y2"), arriving),
+        async {
+            let first = Stay::by(pointer, 1).copy(1);
+            a.clipboard_follow.took(b, first, counter);
+            drop(writing);
+        }
+    );
+    assert_eq!((result.err(), clip(a)), (None, "y2".into()));
+}
+
+/// B runs an older version and is slow to take X1. The user returns, copies
+/// X2 and goes back to B. X2 is not a late copy: it was there at the switch.
+#[tokio::test]
+async fn an_older_peer_gets_the_copy_made_before_the_switch() {
+    let lan = Lan::speaking(crate::link::PNG_CLIPBOARD, 2).await;
+    let (a, b) = (&lan.cores[0], &lan.cores[1]);
+    copy(a, "x1").await;
+    // Stands for the seconds that a picture or files need.
+    let transfer = test_hold::hold(&receive_folder(b).unwrap());
+    let visit = lan.go(0, 1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    lan.back(0, 1, visit).await;
+    copy(a, "x2").await;
+    lan.go(0, 1);
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    transfer.add_permits(100);
+    assert!(within(Duration::from_secs(3), || clip(b) == "x2").await);
+}
+
+/// Older versions everywhere. A copy from C hangs on its way to A, so A waits
+/// with X. In the meantime Z is copied on B, long after the switch.
+#[tokio::test]
+async fn an_older_peer_keeps_its_newer_copy_while_another_one_arrives() {
+    let lan = Lan::speaking(crate::link::PNG_CLIPBOARD, 3).await;
+    let (a, b, c) = (&lan.cores[0], &lan.cores[1], &lan.cores[2]);
+    copy(a, "x").await;
+    let visit = lan.go(0, 2);
+    assert!(within(Duration::from_secs(3), || clip(c) == "x").await);
+    copy(c, "y").await;
+    let _transfer = test_hold::hold(&receive_folder(a).unwrap());
+    lan.back(0, 2, visit).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lan.go(0, 1);
+    tokio::time::sleep(Duration::from_millis(2_500)).await;
+    copy(b, "z").await;
+    // C is gone, so there is nothing to wait for any more.
+    drop_session(a, &lan.peers[2].id);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(clip(b), "z");
+}
+
+/// The computer with the mouse runs an older version, which does not number
+/// its stays. The user copies Y here and chooses Return control.
+#[tokio::test]
+async fn return_control_brings_the_copy_to_an_older_version() {
+    let (_directory, core, peer) = receiving_fixture();
+    allow_clipboard(&core);
+    let mut remote = connected_session(&core, &peer, crate::link::CAPS_LOCK_SYNC).await;
+    let released = || {
+        let owed = Ended::Receiving {
+            owes_clipboard: true,
+        };
+        control_released(&core, &peer.id, Some(owed));
+    };
+    copy(&core, "from before").await;
+    control_arrived(&core, &peer.id, Some(Uuid::new_v4()), None);
+    released();
+    let sent = tokio::time::timeout(Duration::from_millis(300), remote.next()).await;
+    assert!(sent.is_err(), "nothing was copied during that visit");
+    control_arrived(&core, &peer.id, Some(Uuid::new_v4()), None);
+    copy(&core, "y").await;
+    released();
+    assert_eq!(remote.take_text().await, "y");
+}
+
+/// The user goes back and forth without copying again. The second time the
+/// long text is still on the other computer, and nothing went wrong there.
+#[tokio::test]
+async fn long_text_that_is_already_there_is_not_shown_as_failed() {
+    let lan = Lan::new(2).await;
+    let (a, b) = (&lan.cores[0], &lan.cores[1]);
+    let large = "x".repeat(MAX_CLIPBOARD + 1);
+    copy(a, &large).await;
+    lan.both_have(0, 1).await;
+    assert_eq!(clip(b), large);
+    lan.go(0, 1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let shown = b.clipboard_follow.copies().remove(&lan.peers[0].id);
+    assert_eq!(shown.unwrap().state, "delivered");
 }

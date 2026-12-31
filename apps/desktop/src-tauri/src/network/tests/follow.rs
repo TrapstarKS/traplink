@@ -49,7 +49,7 @@ fn visit(core: &Arc<Core>, id: &str) -> Departure {
 }
 /// The pointer of this computer has been on a peer and is home again.
 fn been_there(core: &Core) -> Stay {
-    let stay = core.clipboard_follow.set_off().unwrap();
+    let stay = set_off(core, "", Uuid::new_v4()).unwrap();
     control_came_home(core);
     stay
 }
@@ -550,14 +550,14 @@ async fn return_control_accepts_the_copy_made_during_the_visit() {
     allow_clipboard(&core);
     let mut remote = connected_session(&core, &peer, crate::link::PROTOCOL).await;
     copy(&core, "copied before leaving").await;
-    let there = core.clipboard_follow.set_off().unwrap();
     let departure = visit(&core, &peer.id);
-    follow_clipboard(core.clone(), peer.id.clone(), departure);
-    assert_eq!(remote.take_text().await, "copied before leaving");
-    reaches(&core, &peer.id, "delivered").await;
     let Departure::Visit(token) = departure else {
         unreachable!()
     };
+    let there = set_off(&core, &peer.id, token).unwrap();
+    follow_clipboard(core.clone(), peer.id.clone(), departure);
+    assert_eq!(remote.take_text().await, "copied before leaving");
+    reaches(&core, &peer.id, "delivered").await;
     // Someone chose Return control on the peer.
     let stop = Wire::Flow {
         session: token,

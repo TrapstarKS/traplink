@@ -29,6 +29,8 @@ pub struct InputState {
     pub sending_to: Option<String>,
     pub pending_control: Option<Uuid>,
     receiving: Option<Receiver>,
+    /// When the pointer of another computer was last here.
+    pub(crate) hosted_until: Option<Instant>,
     // Enigo's macOS destructor waits for posted native events. Reuse one idle
     // injector so that drain never stalls a handoff or the encrypted LAN reader.
     #[cfg(target_os = "macos")]
@@ -43,6 +45,7 @@ impl InputState {
     fn finish_receiving(&mut self) {
         if let Some(mut receiver) = self.receiving.take() {
             receiver.release_all();
+            self.hosted_until = Some(Instant::now());
             #[cfg(target_os = "macos")]
             if receiver.codes.is_empty() && receiver.buttons.is_empty() {
                 self.idle_injector = Some((receiver.enigo, receiver.caps_lock));
@@ -512,6 +515,29 @@ pub fn stop_focused(core: &Core, peer: &str) {
         if state.sending_to.as_deref() == Some(peer) && state.flow.switch.peer().is_none() {
             state.sending_to = None;
             state.pending_control = None;
+        }
+    }
+}
+/// Linux has no input injection, so tests put the pointer of a peer here.
+#[cfg(all(test, target_os = "linux"))]
+impl InputState {
+    pub(crate) fn host(&mut self, peer: &str, session: Uuid, clipboard: bool) {
+        self.receiving = Some(Receiver {
+            peer: peer.into(),
+            last_seen: Instant::now(),
+            permitted_at: Instant::now(),
+            flow: Some(ReceiverFlow {
+                session: Some(session),
+                watch: ReturnWatch::new(FlowEdge::Right),
+                clipboard,
+                returned_at: None,
+            }),
+            layout: None,
+        });
+    }
+    pub(crate) fn guest_returns(&mut self) {
+        if let Some(flow) = self.receiving.as_mut().and_then(|r| r.flow.as_mut()) {
+            flow.returned_at = Some(Instant::now());
         }
     }
 }

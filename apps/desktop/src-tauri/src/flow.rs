@@ -1893,7 +1893,7 @@ async fn complete_start(
     }) else {
         return;
     };
-    let stay = core.clipboard_follow.set_off();
+    let stay = crate::network::set_off(&core, peer, session);
     let result = tokio::time::timeout(
         Duration::from_secs(3),
         crate::network::flow_start_on(&link, session, config.edge, entry, config.clipboard, stay),
@@ -1958,6 +1958,7 @@ async fn complete_start(
         }
     };
     if !started {
+        crate::network::stay_ended(&core);
         // A missing acknowledgement can leave a receiver active. A negative
         // acknowledgement, such as a busy legacy peer, did not start a visit.
         if receiver_may_have_started {

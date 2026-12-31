@@ -137,11 +137,16 @@ struct State {
     /// Counts the moves of this computer's pointer, and when it last came home.
     moves: u64,
     home: u64,
-    /// The peer this computer's pointer is on, with the visit and its start.
+    /// The peer this computer's pointer is on or on its way to, with the visit
+    /// and its start.
     visiting: Option<(String, Uuid, Instant)>,
     guest: Option<Guest>,
+    /// The copy that was here when a pointer last arrived.
+    arrived: Option<CopyId>,
     /// The copy on this clipboard, with the change counter that belongs to it.
     holds: Option<(u64, CopyId)>,
+    /// The copy whose files were edited last, and the one it became.
+    edited: Option<(CopyId, CopyId)>,
     /// Counts the copies seen on this clipboard.
     copied: u64,
     /// Writes under way. The change counter moves before their copy is known.
@@ -167,7 +172,9 @@ impl Default for State {
             home: 0,
             visiting: None,
             guest: None,
+            arrived: None,
             holds: None,
+            edited: None,
             copied: 0,
             writing: 0,
             version: 0,
@@ -221,6 +228,12 @@ impl State {
         self.holds = Some((counter, copy));
         self.see(copy);
     }
+    /// Whether the pointer that left for `peer` neither made nor brought `copy`.
+    fn found(&self, peer: &str, departure: Departure, copy: CopyId) -> bool {
+        let guest = self.guest.as_ref().filter(|guest| guest.peer == peer);
+        !matches!(departure, Departure::Visit(_))
+            && guest.is_none_or(|guest| guest.stay.by != copy.during.by)
+    }
     fn come_home(&mut self) {
         self.visiting = None;
         self.moves += 1;
@@ -258,16 +271,15 @@ impl State {
 
 /// Where control went and what that means for this computer's clipboard.
 #[derive(Default)]
-pub struct ClipboardFollow(Mutex<State>);
+pub struct ClipboardFollow(Mutex<State>, tokio::sync::Mutex<()>);
 impl ClipboardFollow {
-    /// Numbers the stay at a peer that this computer's pointer sets off to.
-    pub(crate) fn set_off(&self) -> Option<Stay> {
-        let mut state = self.0.lock().ok()?;
-        state.moves += 1;
-        Some(Stay {
-            by: state.run,
-            stay: state.moves,
-        })
+    /// Moves on to when nobody waits for a copy of the last guest any more.
+    #[cfg(test)]
+    pub(super) fn long_after_the_guest(&self) {
+        let mut state = self.0.lock().unwrap();
+        if let Some(left) = state.guest.as_mut().and_then(|guest| guest.left.as_mut()) {
+            *left -= LATE_COPY;
+        }
     }
     fn leave(&self, peer: &str, departure: Departure) -> Option<u64> {
         let mut state = self.0.lock().ok()?;
@@ -296,12 +308,20 @@ impl ClipboardFollow {
         }
     }
     /// The copied files here are not what they were when they were last sent.
-    /// That makes this another copy.
-    pub(super) fn edited(&self) {
+    /// That makes the one at `counter` another copy.
+    pub(super) fn edited(&self, counter: u64) {
         if let Ok(mut state) = self.0.lock() {
-            state.version += 1;
-            state.holds = None;
+            if let Some((_, old)) = state.holds.filter(|(at, _)| *at == counter) {
+                state.holds = None;
+                let new = state.look(counter);
+                state.edited = Some((old, new));
+            }
         }
+    }
+    /// What `copy` became if its files turned out to be edited.
+    fn after_edit(&self, copy: CopyId) -> CopyId {
+        let edited = self.0.lock().ok().and_then(|state| state.edited);
+        edited.map_or(copy, |(old, new)| if old == copy { new } else { copy })
     }
     /// Remembers that `peer` had or refused `copy`.
     pub(super) fn dealt_with(&self, peer: &str, copy: CopyId) {
@@ -316,12 +336,18 @@ impl ClipboardFollow {
         }
     }
     /// Holds back the followers while a copy from another computer is written.
-    pub(super) fn write(&self) -> Writing<'_> {
+    /// The next write is judged by what this one leaves here, so it waits for
+    /// its turn.
+    pub(super) async fn write(&self) -> Writing<'_> {
+        let turn = self.1.lock().await;
         if let Ok(mut state) = self.0.lock() {
             state.writing += 1;
             state.version += 1;
         }
-        Writing(self)
+        Writing {
+            follow: self,
+            _turn: turn,
+        }
     }
     /// The copy that `peer` shared is on this clipboard at `counter`.
     pub(super) fn took(&self, peer: &str, share: Option<Share>, counter: Option<u64>) {
@@ -358,6 +384,10 @@ impl ClipboardFollow {
     }
     fn delivered(&self) -> Option<ClipboardDigest> {
         self.0.lock().ok()?.delivered.clone()
+    }
+    fn found(&self, peer: &str, departure: Departure, copy: CopyId) -> bool {
+        let state = self.0.lock();
+        state.is_ok_and(|state| state.found(peer, departure, copy))
     }
     fn is_current(&self, epoch: u64) -> bool {
         self.0.lock().is_ok_and(|state| state.epoch == epoch)
@@ -432,10 +462,13 @@ fn spawn(core: Arc<Core>, id: String, departure: Departure, epoch: u64, left: In
     });
 }
 /// Drops back to normal looks at the clipboard once a write is over.
-pub(super) struct Writing<'a>(&'a ClipboardFollow);
+pub(super) struct Writing<'a> {
+    follow: &'a ClipboardFollow,
+    _turn: tokio::sync::MutexGuard<'a, ()>,
+}
 impl Drop for Writing<'_> {
     fn drop(&mut self) {
-        if let Ok(mut state) = self.0 .0.lock() {
+        if let Ok(mut state) = self.follow.0.lock() {
             state.writing -= 1;
         }
     }
@@ -451,11 +484,12 @@ fn settle_stays(core: &Core) {
     let Ok(input) = core.input.lock() else { return };
     let came_home = visiting
         .as_ref()
-        .is_some_and(|(peer, token, _)| !input.flow.is_on(peer, *token));
+        .is_some_and(|(_, token, _)| input.flow.switch_id() != Some(*token));
     let guest = guest.filter(|guest| guest.left.is_none());
     let guest_left = guest
         .as_ref()
         .is_some_and(|guest| !input.hosts(&guest.peer, guest.token));
+    let hosted_until = input.hosted_until.unwrap_or_else(Instant::now);
     drop(input);
     let Ok(mut state) = core.clipboard_follow.0.lock() else {
         return;
@@ -465,7 +499,7 @@ fn settle_stays(core: &Core) {
     }
     if let (true, Some(old), Some(now)) = (guest_left, guest, state.guest.as_mut()) {
         if now.token == old.token {
-            now.left.get_or_insert_with(Instant::now);
+            now.left.get_or_insert(hosted_until);
         }
     }
 }
@@ -475,6 +509,10 @@ fn settle_stays(core: &Core) {
 /// round.
 pub(super) fn copy_here(core: &Core) -> Option<CopyId> {
     settle_stays(core);
+    look_here(core)
+}
+/// The same, as part of a stay that just ended.
+fn look_here(core: &Core) -> Option<CopyId> {
     loop {
         let version = {
             let state = core.clipboard_follow.0.lock().ok()?;
@@ -490,10 +528,20 @@ pub(super) fn copy_here(core: &Core) -> Option<CopyId> {
         }
     }
 }
-/// Whether something else was copied here since `share` set off. A clipboard
-/// that was only emptied leaves nothing else to send.
-pub(super) fn replaced(core: &Core, share: Share) -> bool {
-    copy_here(core).is_some_and(|here| here != share.copy) && !core.clipboard.is_empty()
+/// Whether something else was copied here since `share` set off for `peer`. A
+/// clipboard that was only emptied leaves nothing else to send. What others
+/// copy here later does not replace what the pointer of `peer` did.
+pub(super) fn replaced(core: &Core, peer: &str, share: Share) -> bool {
+    let Some(here) = copy_here(core).filter(|here| *here != share.copy) else {
+        return false;
+    };
+    let by_others = core.clipboard_follow.0.lock().is_ok_and(|state| {
+        let guest = state.guest.as_ref().filter(|guest| guest.peer == peer);
+        guest.is_some_and(|guest| {
+            guest.stay.by == share.copy.during.by && guest.stay.by != here.during.by
+        })
+    });
+    !by_others && !core.clipboard.is_empty()
 }
 /// Whether to take a copy from `peer` now.
 pub(super) fn judge(core: &Core, peer: &str, arriving: &Arriving) -> Verdict {
@@ -538,20 +586,41 @@ pub(super) fn describe(
         return None;
     }
     let copy = state.look(counter);
-    let guest = state.guest.as_ref().filter(|guest| guest.peer == peer);
-    let found = !matches!(departure, Departure::Visit(_))
-        && guest.is_none_or(|guest| guest.stay.by != copy.during.by);
+    let found = state.found(peer, departure, copy);
     Some(Share { copy, found })
 }
 
+/// Numbers the stay at `peer` that this computer's pointer sets off to, on the
+/// visit with this token. It counts from now on, because `peer` may use the
+/// number even if this computer never hears that the visit began.
+pub(crate) fn set_off(core: &Core, peer: &str, token: Uuid) -> Option<Stay> {
+    copy_here(core);
+    let mut state = core.clipboard_follow.0.lock().ok()?;
+    state.moves += 1;
+    state.visiting = Some((peer.to_owned(), token, Instant::now()));
+    Some(Stay {
+        by: state.run,
+        stay: state.moves,
+    })
+}
+/// A stay ended without anything to share, as with a lost connection or a
+/// visit that did not begin. What is copied from now on is not part of it.
+pub(crate) fn stay_ended(core: &Core) {
+    look_here(core);
+    settle_stays(core);
+}
 /// This computer's pointer is home, or someone else's that was here is gone.
 pub(crate) fn control_came_home(core: &Core) {
-    control_moved(core, |state| state.come_home());
+    // Whatever was copied until now belongs to the stay that ends.
+    look_here(core);
+    control_moved(core, State::come_home);
 }
 /// The pointer of `peer` arrived. Older versions do not number their stays.
 pub(super) fn control_arrived(core: &Core, peer: &str, token: Option<Uuid>, stay: Option<Stay>) {
+    copy_here(core);
     control_moved(core, |state| {
         state.visiting = None;
+        state.arrived = state.holds.map(|(_, copy)| copy);
         state.guest = stay.map(|stay| Guest {
             peer: peer.to_owned(),
             token,
@@ -561,8 +630,6 @@ pub(super) fn control_arrived(core: &Core, peer: &str, token: Option<Uuid>, stay
     });
 }
 fn control_moved(core: &Core, change: impl FnOnce(&mut State)) {
-    // Whatever was copied until now belongs to the stay that ends.
-    copy_here(core);
     if let Ok(mut state) = core.clipboard_follow.0.lock() {
         state.epoch += 1;
         change(&mut state);
@@ -604,9 +671,9 @@ fn cannot_compare(core: &Core, peer: &str) -> bool {
 
 /// Keeps why this computer turned down a copy from `from`, for the person who
 /// just came back here and finds it missing. Refusals that pass, and copies
-/// that gave way to a newer one, need no explanation.
+/// that are here already or gave way to a newer one, need no explanation.
 pub(super) fn refused(core: &Core, from: &str, content: &'static str, error: &str) {
-    if error != NEWER_COPY && !passes(error) {
+    if ![NEWER_COPY, ALREADY_THERE].contains(&error) && !passes(error) {
         core.clipboard_follow.note(
             from,
             "received",
@@ -671,12 +738,17 @@ pub(super) async fn follow(
     if departure == Departure::Released {
         let counter = core.clipboard.sequence();
         let here = counter.and_then(|counter| describe(core, id, departure, counter));
-        settled = here.filter(|here| here.found).map(|here| Some(here.copy));
+        let arrived = core.clipboard_follow.0.lock().ok().and_then(|s| s.arrived);
+        settled = here
+            .map(|here| Some(here.copy))
+            .filter(|here| *here == arrived);
     }
     let mut offer: Option<Offer> = None;
     // The delivery of one copy can outlast the time for late ones. The next
     // may have come in the meantime.
     let mut busy_until = left;
+    // The copy that waits only for this computer's own earlier share.
+    let mut queued = None;
     while core.clipboard_follow.is_current(epoch)
         && departure.holds(core, id)
         && clipboard_permitted(core, id)
@@ -690,11 +762,17 @@ pub(super) async fn follow(
         let blunt = cannot_compare(core, id);
         let window = if blunt { FILLING } else { LATE_COPY };
         let late = left.elapsed() >= window;
-        if blunt && late {
+        // The earlier share is written there anyway, and this one is newer.
+        if blunt && late && queued != Some(copy) {
             return;
         }
         let caught_up = busy_until.elapsed() > WATCH_CLOSELY;
         offer = offer.filter(|offer| offer.copy == copy);
+        let found = copy.is_some_and(|copy| core.clipboard_follow.found(id, departure, copy));
+        if late && settled.is_some() && offer.is_none() && found {
+            // Someone else copied this one, and it stays here.
+            return;
+        }
         if settled == Some(copy) || (late && caught_up && settled.is_some() && offer.is_none()) {
             // Without a counter there is no telling when to look again.
             if late || copy.is_none() {
@@ -716,10 +794,12 @@ pub(super) async fn follow(
         // computer that stalls does not hold this up for long.
         let link = session(core, id).ok();
         let patient = offer.since.elapsed() < PATIENCE;
-        let share = link.as_ref().and_then(|link| {
-            let waits = arriving_first(core, id, copy, patient);
-            (!waits).then(|| AutomaticShare::begin(&link.clipboard))?
-        });
+        let waits = link.is_some() && arriving_first(core, id, copy, patient);
+        let share = link
+            .as_ref()
+            .filter(|_| !waits)
+            .and_then(|link| AutomaticShare::begin(&link.clipboard));
+        queued = (link.is_some() && !waits && share.is_none()).then_some(copy);
         if link.is_some() && share.is_none() {
             if offer.since.elapsed() > FILLING {
                 core.clipboard_follow
@@ -734,6 +814,8 @@ pub(super) async fn follow(
             delivered: delivered.as_ref(),
         };
         let result = offer_clipboard(core.clone(), id, Some(automatic)).await;
+        let copy = copy.map(|copy| core.clipboard_follow.after_edit(copy));
+        offer.copy = copy;
         if let Ok(Some(digest)) = &result {
             core.clipboard_follow.deliver(epoch, id, departure, digest);
         }

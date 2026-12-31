@@ -107,10 +107,12 @@ Flow lets the pointer cross a chosen outer screen edge to a paired computer. Ope
   - Passing trouble (the clipboard is in use by another program, another copy is on its way, the link is reconnecting) is retried for up to 30 s. A lasting refusal, such as a permission that is off, is not.
   - Copies can arrive out of order, so from protocol revision 8 each automatic copy says when it was made. That is not a time. It is a random ID of the pointer (one per run of TrapLink), the number of the stay at a computer during which it was made, and the number of the copy on that computer. The receiver keeps its own copy if that one is newer. A copy made on either computer during a longer transfer ends that transfer, so the new one does not have to wait for it. A copy that gave way once does so again. A clipboard that was only emptied, as password managers do, never counts as newer.
   - Copies made with the pointers of two computers have no common order. The pointer that arrives brings its copy, once. A copy it only found on the computer it leaves goes along only if that computer had, or turned down, the one at home.
+  - A stay counts from the moment the pointer sets off until it is home, also when the switch is called off or the connection drops during the visit. Someone else's copy made on that computer more than 10 s later neither goes along nor cuts off a delivery.
   - One order cannot be known: with a program that takes long to copy, someone copies there, copies again on the other computer and is back before the first program has finished. The copy that appears last then counts as the newer one.
+  - Some Windows programs create a format only when it is pasted, and that can look like a new copy. Pasting the old copy while a new one is still on its way can therefore keep the new one out. Copying it again helps.
   - The receiver checks its permission before every attempt to write. Another program can keep the clipboard open for up to a second.
   - A copy that just came from the other computer is not sent back, and long text, images and files it already holds are not sent again. A copied file that was edited since is.
-  - A peer before revision 8 takes every copy, even over a newer one. It therefore gets late copies only in the first 2 s after a switch.
+  - A peer before revision 8 takes every copy, even over a newer one. It therefore gets late copies only in the first 2 s after a switch. A copy that was there at the switch still goes out after that if it had to wait for the one before it.
   - The Flow panel shows whether the last copy arrived, or why it did not. The status holds the kind of content only. Clipboard contents are never logged.
 
 Limitations:

@@ -30,7 +30,9 @@ use tokio::{
 use uuid::Uuid;
 
 mod follow;
-pub(crate) use follow::{control_came_home, follow_clipboard, sharing_ended, Departure};
+pub(crate) use follow::{
+    control_came_home, follow_clipboard, set_off, sharing_ended, stay_ended, Departure,
+};
 use follow::{Arriving, Verdict};
 pub use follow::{ClipboardFollow, CopyStatus, Share, Stay};
 
@@ -2184,7 +2186,7 @@ async fn write_copy(
             Ok(follow::judge_at(&core, &id, &arriving, counter) == Verdict::Keep)
         }
     };
-    let writing = core.clipboard_follow.write();
+    let writing = core.clipboard_follow.write().await;
     let written = core.clipboard.write_unless(content, newer).await?;
     let Written::Done(counter) = written else {
         core.clipboard_follow.gave_way(arriving.share);
@@ -2237,7 +2239,8 @@ fn control_released(core: &Arc<Core>, peer: &str, ended: Option<Ended>) {
         }) if clipboard_permitted(core, peer) => {
             follow_clipboard(core.clone(), peer.into(), Departure::Released);
         }
-        _ => {}
+        Some(Ended::Receiving { .. }) => stay_ended(core),
+        None => {}
     }
 }
 fn incoming_input(
@@ -2631,6 +2634,7 @@ async fn run_session(
             }
         }
     }
+    stay_ended(&core);
 }
 /// Ends the incoming transfers of a closed connection.
 fn release_transfers<T: 'static>(
@@ -2870,10 +2874,11 @@ async fn offer_clipboard(
                 if skipped(&digest) {
                     return Ok(None);
                 }
-                if sequence.is_some_and(|now| core.clipboard_sync.outdated(id, &digest, now)) {
+                let now = sequence.filter(|now| core.clipboard_sync.outdated(id, &digest, *now));
+                if let Some(counter) = now {
                     // The user edited a file since. The peer has this copy,
                     // but not what is in it now.
-                    core.clipboard_follow.edited();
+                    core.clipboard_follow.edited(counter);
                     share = describe()?;
                 }
                 (ClipboardFormat::Files(entries), reader, total, digest)
@@ -3407,7 +3412,7 @@ async fn send_stream(
             permit_transfer(&core, id, clipboard.as_ref())?;
             // The user copied something else in the meantime. That should not
             // have to wait for the rest of this one.
-            if share.is_some_and(|share| follow::replaced(&core, share)) {
+            if share.is_some_and(|share| follow::replaced(&core, id, share)) {
                 return Err(CHANGING.into());
             }
             // The receiver can refuse a transfer it accepted, for example when
@@ -3825,7 +3830,7 @@ mod tests {
             crate::link::SCOPED_FLOW,
             crate::link::CLIPBOARD_FOLLOWS,
         ];
-        let stay = ClipboardFollow::default().set_off();
+        let stay = Some(Stay::by(Uuid::new_v4(), 1));
         for protocol in protocols {
             let (tx, mut rx) = mpsc::channel(1);
             let (cancel, _) = watch::channel(false);
