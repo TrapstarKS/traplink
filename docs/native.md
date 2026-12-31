@@ -83,7 +83,7 @@ Flow lets the pointer cross a chosen outer screen edge to a paired computer. Ope
   - When the session drops, control returns locally at once and the peer's edge is suspended.
   - The app then redials the last-good address with exponential backoff: 500 ms base, doubling, capped at 15 s, with ±20 % jitter, for 10 attempts, and once a minute after that. If the peer does not answer there, it looks for it on the local network; only a computer with the pinned key is accepted.
   - A resume from sleep (a wall-clock jump of more than 5 s) or a change in local IPv4 addresses restarts the attempts immediately.
-  - To avoid both sides dialling at once, the computer with the larger device ID waits an extra 1.5 s. If the dials cross anyway, both computers keep the one from the lower device ID. A dial that completes later does not replace a connection that works.
+  - To avoid both sides dialling at once, the computer with the larger device ID waits an extra 1.5 s. If the dials cross anyway, both computers keep the one from the lower device ID. A peer before protocol revision 8 always keeps its newest, so with it this computer does the same. A dial that completes later does not replace a connection that works.
   - When the peer intentionally disconnects (`goodbye`), this side does not reconnect.
   - After the first 10 attempts, the UI shows "No connection".
   - "Repair connection" ends any control and drops the session. It reinstalls the hooks, resets the attempt counter and dials once immediately. Only a connection the native side actually re-established is reported as success.

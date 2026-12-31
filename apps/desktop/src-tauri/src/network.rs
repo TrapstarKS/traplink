@@ -1410,6 +1410,7 @@ pub async fn connect_invitation(core: Arc<Core>, invitation: &str) -> Result<Pee
     let deadline = tokio::time::Instant::now() + CONNECTION_TIMEOUT;
     let mut last_error = connection_timeout();
     let mut answered = false;
+    let own = core.addresses();
     for (index, address) in invitation.candidates.iter().enumerate() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -1438,14 +1439,16 @@ pub async fn connect_invitation(core: Arc<Core>, invitation: &str) -> Result<Pee
             Ok(Err(error)) => error,
             Err(_) => connection_timeout(),
         };
+        if pair_commit_started {
+            return Err(error);
+        }
         // An address that the network cannot reach, such as one of a VPN, says
-        // less than the computer that answered at another one.
-        if error == INVITE_OVER || !answered {
+        // less than the computer that answered at another one. One that this
+        // computer has as well, such as that of a virtual adapter, leads here.
+        let leads_here = own.contains(&address.to_string());
+        if !leads_here && (error == INVITE_OVER || !answered) {
             answered = error == INVITE_OVER;
             last_error = error;
-        }
-        if pair_commit_started {
-            return Err(last_error);
         }
     }
     Err(last_error)
@@ -1601,11 +1604,13 @@ fn install_session(
         .lock()
         .map_err(|_| "Network lock unavailable.")?;
     // Both computers keep the same one of two crossed dials: that of the lower
-    // device ID. Each keeping its newest would close both.
+    // device ID. Each keeping its newest would close both. Older versions do
+    // keep their newest, so with them this one does the same.
     let own_wins = data.device_id < peer.id;
-    if sessions.get(&peer.id).is_some_and(|old| {
+    let crossed = sessions.get(&peer.id).is_some_and(|old| {
         old.dialled != dialled && old.dialled == own_wins && old.opened.elapsed() < CROSSED_DIALS
-    }) {
+    });
+    if crossed && protocol >= crate::link::CLIPBOARD_FOLLOWS {
         return Ok(());
     }
     let replaced = sessions.insert(peer.id.clone(), session.clone());
@@ -2595,13 +2600,18 @@ async fn run_session(
         .await;
     }
     reader_task.abort();
-    // A file that is ready but was not taken over yet is listed as well.
-    starts.abort_all();
-    while let Some(started) = starts.join_next().await {
-        if let Ok((_, staged, _)) = started {
-            files.extend(staged);
+    // A file can still be waiting for its drive. It is deleted once it is
+    // there, which must not hold up the end of the session.
+    let ended = core.clone();
+    tokio::spawn(async move {
+        while let Some(started) = starts.join_next().await {
+            if let Ok((request, staged, _)) = started {
+                if !staged.is_empty() {
+                    ended.transfer_status(&request, "failed");
+                }
+            }
         }
-    }
+    });
     release_transfers(&core, files, commits);
     if let Ok(mut incoming) = clipboard.incoming.lock() {
         *incoming = None;

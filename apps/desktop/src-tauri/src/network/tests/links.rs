@@ -229,3 +229,83 @@ fn a_transfer_given_up_while_the_drive_wakes_up_leaves_nothing_behind() {
         assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
     });
 }
+
+/// Creating a file can have to wait for a drive too, after the folder was found.
+/// The connection can be lost meanwhile.
+#[test]
+fn a_connection_lost_while_a_file_is_created_leaves_nothing_behind() {
+    with_a_sleeping_drive(|folder| async move {
+        let (_directory, core, peer) = receiving_fixture();
+        let mut remote = connected_session(&core, &peer, crate::link::PROTOCOL).await;
+        remote.send(a_file(&Uuid::new_v4().to_string())).await;
+        remote.sync().await;
+        // The folder is next in line for the drive.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        // It is there at once, and the new file has to wait.
+        let (awake, sleeping) = std::sync::mpsc::channel::<()>();
+        let drive = tokio::task::spawn_blocking(move || sleeping.recv());
+        folder.send(()).unwrap();
+        let received = receive_folder(&core).unwrap();
+        settle(|| received.exists()).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        drop(remote);
+        settle(|| !is_connected(&core, &peer.id)).await;
+        awake.send(()).unwrap();
+        drive.await.unwrap().unwrap();
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let left: Vec<_> = std::fs::read_dir(received).unwrap().flatten().collect();
+        assert!(left.is_empty(), "left behind: {left:?}");
+    });
+}
+
+/// Virtual adapters have the same address on many computers, such as
+/// 192.168.56.1 with VirtualBox. An invitation lists it as well, and at that
+/// address this computer reaches itself.
+#[tokio::test]
+async fn an_address_that_both_computers_have_does_not_end_the_invitation() {
+    let directories = [0, 1].map(|_| tempfile::tempdir().unwrap());
+    let [mut here, inviting] =
+        [0, 1].map(|n: usize| Core::for_test(directories[n].path().to_path_buf(), 48372));
+    Arc::get_mut(&mut here).unwrap().local_ipv4 =
+        crate::state::AddressCache::new(Arc::new(|| vec![Ipv4Addr::LOCALHOST]));
+    let shared = serve(&here).await;
+    here.data.lock().unwrap().settings.port = shared.port();
+    // The firewall of the inviting computer turns this one away.
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let blocked = closed.local_addr().unwrap().to_string();
+    drop(closed);
+    inviting.listening.store(true, Ordering::Relaxed);
+    let addresses = vec![shared.to_string(), blocked];
+    let invite = create_invite_for_addresses(&inviting, addresses).unwrap();
+    let error = connect_invitation(here, &invite.invitation).await.err();
+    assert!(inviting.invite.lock().unwrap().is_some(), "still open");
+    assert_ne!(error.as_deref(), Some(INVITE_OVER));
+}
+
+/// Older versions always keep the connection that was ready last.
+#[tokio::test]
+async fn a_crossed_dial_with_an_older_version_leaves_a_connection() {
+    let (_directory, core, mut peer) = receiving_fixture();
+    // This computer has the lower device ID.
+    peer.id = format!("f{}", &peer.id[1..]);
+    {
+        let mut data = core.data.lock().unwrap();
+        data.device_id = format!("0{}", &data.device_id[1..]);
+        data.peers[0].peer.id = peer.id.clone();
+    }
+    let older = crate::link::CLIPBOARD_FOLLOWS - 1;
+    // This computer's dial is ready first, on both computers.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (dialled, accepted) = tokio::join!(TcpStream::connect(address), listener.accept());
+    let (local, _) = noise_transport_pair();
+    let stream = dialled.unwrap();
+    install_session(core.clone(), stream, local, peer.clone(), older, true).unwrap();
+    // Then the one of the older version, which closes the first for it.
+    let mut second = connected_session(&core, &peer, older).await;
+    drop(accepted.unwrap());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(is_connected(&core, &peer.id), "both connections are gone");
+    second.sync().await;
+}
