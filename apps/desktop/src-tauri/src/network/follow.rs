@@ -739,9 +739,11 @@ pub(super) async fn follow(
         let counter = core.clipboard.sequence();
         let here = counter.and_then(|counter| describe(core, id, departure, counter));
         let arrived = core.clipboard_follow.0.lock().ok().and_then(|s| s.arrived);
+        // A copy of this pointer from an earlier visit may still be due. With
+        // an older version there is no telling.
         settled = here
-            .map(|here| Some(here.copy))
-            .filter(|here| *here == arrived);
+            .filter(|here| here.found && Some(here.copy) == arrived)
+            .map(|here| Some(here.copy));
     }
     let mut offer: Option<Offer> = None;
     // The delivery of one copy can outlast the time for late ones. The next

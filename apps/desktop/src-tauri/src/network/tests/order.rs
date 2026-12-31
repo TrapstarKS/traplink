@@ -606,6 +606,27 @@ async fn a_copy_made_after_a_switch_that_was_called_off_comes_along() {
     assert_eq!(lan.both_have(0, 1).await, ("x".into(), "x".into()));
 }
 
+/// The pointer brings Y home, where another app keeps the clipboard busy. It
+/// touches the edge once more meanwhile. That visit copied nothing, but Y is
+/// still due.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_switch_that_was_called_off_does_not_drop_the_copy_before_it() {
+    let lan = Lan::new(2).await;
+    let (a, b) = (&lan.cores[0], &lan.cores[1]);
+    copy(a, "old").await;
+    let visit = lan.go(0, 1);
+    assert!(within(Duration::from_secs(3), || clip(b) == "old").await);
+    copy(b, "y").await;
+    a.clipboard.occupy(usize::MAX);
+    lan.back(0, 1, visit).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    lan.brush(0, 1).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    a.clipboard.occupy(0);
+    assert!(within(Duration::from_secs(3), || clip(a) == "y").await);
+}
+
 /// Both computers have a mouse. The connection dropped while the pointer of A
 /// was on B. Much later W is copied on B, and B's own pointer takes it to A.
 #[tokio::test]
