@@ -940,6 +940,12 @@ impl FlowState {
     fn matches_session(&self, peer: &str, session: Uuid) -> bool {
         self.switch.peer() == Some(peer) && self.switch_id() == Some(session)
     }
+    /// Whether the pointer is on `peer` in this visit and the clipboard goes along.
+    pub(super) fn shares_clipboard(&self, peer: &str, session: Uuid) -> bool {
+        self.forwarding() == Some(peer)
+            && self.switch_id() == Some(session)
+            && self.peers.get(peer).is_some_and(|config| config.clipboard)
+    }
     pub(super) fn begin_switch(
         &mut self,
         peer: &str,
@@ -1879,7 +1885,11 @@ async fn complete_start(
         return;
     }
     if config.clipboard && crate::network::clipboard_permitted(&core, peer) {
-        crate::network::share_clipboard_on_switch(core.clone(), peer.to_string());
+        crate::network::follow_clipboard(
+            core.clone(),
+            peer.to_string(),
+            crate::network::Departure::Visit(session),
+        );
     }
 }
 
@@ -1914,6 +1924,7 @@ async fn end(core: &Core, peer: &str, session: Uuid, entry: Option<f64>, error: 
         }
         (visit, releases)
     };
+    core.clipboard_follow.arrived(core.clipboard.sequence());
     release_remote(core, peer, visit, releases).await;
 }
 
@@ -1958,6 +1969,8 @@ pub struct FlowStatus {
     pub links: HashMap<String, FlowLinkStatus>,
     pub capture: Option<CaptureStatus>,
     pub saved: HashMap<String, FlowPeerStatus>,
+    /// The last copy that went to or came from each computer by itself.
+    pub copies: HashMap<String, crate::network::CopyStatus>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2069,6 +2082,7 @@ pub fn status(core: &Core) -> FlowStatus {
             .unwrap_or_default(),
         capture,
         saved,
+        copies: core.clipboard_follow.copies(),
     }
 }
 
@@ -3525,9 +3539,16 @@ mod tests {
     async fn delayed_start_ack_respects_the_physical_cursor_and_releases_a_cancelled_receiver() {
         let layout = Layout::single(screen());
         for retreat in [true, false] {
-            let directory = tempfile::tempdir().unwrap();
-            let core = Core::for_test(directory.path().to_path_buf(), 48372);
-            let mode = config(FlowEdge::Right, FlowMode::Edge, 0, true);
+            let (_directory, core, peer) = saved_fixture();
+            {
+                let mut data = core.data.lock().unwrap();
+                data.settings.clipboard_enabled = true;
+                data.peers[0].peer.permissions.clipboard = true;
+            }
+            let mode = FlowConfig {
+                clipboard: true,
+                ..config(FlowEdge::Right, FlowMode::Edge, 0, true)
+            };
             let hit = Instant::now();
             let logic = Arc::new(std::sync::Mutex::new(armed_logic(mode.edge)));
             let sample = |x, y| RawEvent::Move {
@@ -3542,6 +3563,10 @@ mod tests {
             let (outgoing, mut packets) = tokio::sync::mpsc::channel(4);
             let (cancel, _) = tokio::sync::watch::channel(false);
             let link = Arc::new(Session::new(outgoing, cancel, Uuid::new_v4()));
+            core.sessions
+                .lock()
+                .unwrap()
+                .insert(peer.clone(), link.clone());
             let (notifications, _events) = unbounded_channel();
             let controller = Uuid::new_v4();
             let token = {
@@ -3551,11 +3576,11 @@ mod tests {
                     tx: notifications,
                     hook: platform::HookThread,
                 });
-                state.flow.peers.insert("peer".into(), mode);
-                state.sending_to = Some("peer".into());
+                state.flow.peers.insert(peer.clone(), mode);
+                state.sending_to = Some(peer.clone());
                 state
                     .flow
-                    .begin_switch("peer", mode.edge, hit, link)
+                    .begin_switch(&peer, mode.edge, hit, link)
                     .unwrap()
             };
             let source = logic.clone();
@@ -3563,15 +3588,15 @@ mod tests {
             let pending = tokio::spawn(complete_start(
                 core.clone(),
                 controller,
-                "peer".into(),
+                peer.clone(),
                 token,
                 mode,
                 0.5,
-                move |_, peer, at| {
+                move |_, _, at| {
                     Ok(source
                         .lock()
                         .unwrap()
-                        .still_at_crossing(peer, at, &source_layout, None))
+                        .still_at_crossing("peer", at, &source_layout, None))
                 },
             ));
             let request = packets.recv().await.unwrap();
@@ -3588,6 +3613,9 @@ mod tests {
             );
             request.result.unwrap().send(Ok(())).unwrap();
             pending.await.unwrap();
+            // The app that copies is slower than the pointer.
+            let copied = crate::clipboard::Content::Text("copied late".into());
+            core.clipboard.write(copied).await.unwrap();
             let state = core.input.lock().unwrap();
             assert!(state.flow.last_error.is_none());
             if retreat {
@@ -3598,10 +3626,22 @@ mod tests {
                 assert!(
                     matches!(stop, Wire::Flow { session, packet: FlowPacket::Stop } if session == token)
                 );
+                drop(state);
+                // The pointer stayed, and so does the copy.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                assert!(packets.try_recv().is_err());
             } else {
-                assert_eq!(state.flow.forwarding(), Some("peer"));
+                assert_eq!(state.flow.forwarding(), Some(peer.as_str()));
                 assert!(state.flow.last_handoff.is_some());
                 assert!(packets.try_recv().is_err());
+                drop(state);
+                let shared = tokio::time::timeout(Duration::from_secs(2), packets.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    matches!(shared.message, Wire::Clipboard { text, .. } if text == "copied late")
+                );
             }
         }
     }

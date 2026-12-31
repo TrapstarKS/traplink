@@ -6,7 +6,10 @@ pub const RICH_CLIPBOARD: u32 = 5;
 pub const PNG_CLIPBOARD: u32 = 6;
 /// Windows sends its toggle bit with Flow keys for the Mac injector.
 pub const CAPS_LOCK_SYNC: u32 = 7;
-pub const PROTOCOL: u32 = CAPS_LOCK_SYNC;
+/// Automatic clipboard shares say whether the copy is new, and text that does
+/// not fit one message is streamed.
+pub const CLIPBOARD_FOLLOWS: u32 = 8;
+pub const PROTOCOL: u32 = CLIPBOARD_FOLLOWS;
 pub const PROBING: u32 = 2;
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 pub const TIE_BREAK: Duration = Duration::from_millis(1500);

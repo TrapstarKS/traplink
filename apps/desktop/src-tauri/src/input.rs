@@ -62,6 +62,16 @@ struct ReceiverFlow {
     clipboard: bool,
     returned_at: Option<Instant>,
 }
+/// What a stop ended on this computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// This computer's pointer was on the peer.
+    Visit,
+    /// The peer's pointer was here. `owes_clipboard` when the visit shares the
+    /// clipboard and the pointer did not go back over the edge, which shares
+    /// it by itself.
+    Receiving { owes_clipboard: bool },
+}
 pub struct FlowReturnInfo {
     pub entry: f64,
     pub clipboard: bool,
@@ -502,7 +512,7 @@ impl InputState {
             .or_else(|| self.receiving.as_ref().map(|r| r.peer.as_str()))
             .or_else(|| self.flow.switch.peer())
     }
-    pub fn acknowledge_stop(&mut self, peer: &str, token: Uuid) {
+    pub(crate) fn acknowledge_stop(&mut self, peer: &str, token: Uuid) -> Option<Ended> {
         if let Some(start) = self
             .receiving
             .as_ref()
@@ -514,23 +524,27 @@ impl InputState {
                 elapsed_ms: start.elapsed().as_millis() as u64,
             });
         }
-        self.stop_flow(peer, token);
+        self.stop_flow(peer, token)
     }
-    pub fn stop_flow(&mut self, peer: &str, token: Uuid) -> bool {
-        if self
+    pub(crate) fn stop_flow(&mut self, peer: &str, token: Uuid) -> Option<Ended> {
+        if let Some(receiver) = self
             .receiving
             .as_ref()
-            .is_some_and(|r| r.matches(peer, Some(token)))
+            .filter(|r| r.matches(peer, Some(token)))
         {
+            let owes_clipboard = receiver
+                .flow
+                .as_ref()
+                .is_some_and(|flow| flow.clipboard && flow.returned_at.is_none());
             self.finish_receiving();
-            return true;
+            return Some(Ended::Receiving { owes_clipboard });
         }
         if self.flow.switch.peer() == Some(peer) && self.flow.switch_id() == Some(token) {
             self.sending_to = None;
             crate::flow::session_ended(&mut self.flow, peer);
-            return true;
+            return Some(Ended::Visit);
         }
-        false
+        None
     }
 }
 pub fn stop_all(core: &Core) -> Option<String> {

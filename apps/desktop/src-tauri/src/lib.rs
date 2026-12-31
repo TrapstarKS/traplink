@@ -874,6 +874,8 @@ fn sync_start_on_login(core: &Core, enabled: bool) {
     }
 }
 fn stop_all_input(core: &Core, turn_off: bool) {
+    // Whatever visit this ends, no more copies go out on its account.
+    core.clipboard_follow.arrived(core.clipboard.sequence());
     if turn_off {
         if let Ok(mut data) = core.data.lock() {
             data.settings.input_enabled = false;

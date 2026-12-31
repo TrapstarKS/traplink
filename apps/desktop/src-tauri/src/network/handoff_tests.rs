@@ -3,14 +3,11 @@ use crate::flow::SwitchEvent;
 
 // All native movement on these receivers goes to input/test_display.rs.
 // The two cores use real pairing, encrypted TCP, input leases and returns.
-#[tokio::test]
-async fn rapid_handoffs_over_an_authenticated_link() {
-    let a_dir = tempfile::tempdir().unwrap();
-    let b_dir = tempfile::tempdir().unwrap();
+async fn paired(a_dir: &Path, b_dir: &Path) -> (Arc<Core>, String, Arc<Core>, String) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let a = Core::for_test(a_dir.path().to_owned(), address.port());
-    let b = Core::for_test(b_dir.path().to_owned(), 48372);
+    let a = Core::for_test(a_dir.to_owned(), address.port());
+    let b = Core::for_test(b_dir.to_owned(), 48372);
     a.listening.store(true, Ordering::Relaxed);
     let invite = create_invite_for_addresses(&a, vec![address.to_string()]).unwrap();
     let (accepted, connected) = tokio::join!(
@@ -23,6 +20,114 @@ async fn rapid_handoffs_over_an_authenticated_link() {
     accepted.unwrap();
     let a_id = connected.unwrap().id;
     let b_id = b.data.lock().unwrap().device_id.clone();
+    (a, a_id, b, b_id)
+}
+async fn no_visit_left(a: &Core, a_id: &str, b: &Core, b_id: &str) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while crate::input::active_with(a, b_id) || crate::input::active_with(b, a_id) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("both computers must release this visit without Repair connection");
+}
+
+/// The copy may land long after the pointer is gone. One is enough all the
+/// same, there and back, and nothing bounces.
+#[tokio::test]
+async fn one_late_copy_is_enough_in_both_directions() {
+    let a_dir = tempfile::tempdir().unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let (a, a_id, b, b_id) = paired(a_dir.path(), b_dir.path()).await;
+    for core in [&a, &b] {
+        let mut data = core.data.lock().unwrap();
+        data.settings.input_enabled = true;
+        data.settings.clipboard_enabled = true;
+        data.peers[0].peer.permissions.input = true;
+        data.peers[0].peer.permissions.clipboard = true;
+    }
+    let config =
+        crate::flow::FlowConfig::new(FlowEdge::Right, crate::model::FlowMode::Edge, 0, true, true)
+            .unwrap();
+    a.input
+        .lock()
+        .unwrap()
+        .flow
+        .peers
+        .insert(b_id.clone(), config);
+    let copy = |text: String| crate::clipboard::Content::Text(text);
+    let arrives = |core: Arc<Core>, expected: String| async move {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let content = core.clipboard.read(true, usize::MAX).await.unwrap();
+                if matches!(&content, Some(crate::clipboard::Content::Text(text)) if *text == expected)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{expected} never arrived"));
+    };
+    let mut token = Uuid::nil();
+    for (visit, delay) in [0, 30, 120, 400].into_iter().enumerate() {
+        let late = Duration::from_millis(delay);
+        let link = session(&a, &b_id).unwrap();
+        token = {
+            let mut input = a.input.lock().unwrap();
+            input.sending_to = Some(b_id.clone());
+            input
+                .flow
+                .begin_switch(&b_id, config.edge, Instant::now(), link)
+                .unwrap()
+        };
+        flow_start(&a, &b_id, token, config.edge, 0.5, true)
+            .await
+            .unwrap();
+        assert!(a
+            .input
+            .lock()
+            .unwrap()
+            .flow
+            .switch
+            .apply(SwitchEvent::Started {
+                peer: b_id.clone(),
+                ok: true,
+            }));
+        follow_clipboard(a.clone(), b_id.clone(), Departure::Visit(token));
+        tokio::time::sleep(late).await;
+        a.clipboard.write(copy(format!("a{visit}"))).await.unwrap();
+        arrives(b.clone(), format!("a{visit}")).await;
+        for dx in [32, -4 * 32] {
+            let event = InputEvent::MoveBy { dx, dy: 0 };
+            let packet = FlowPacket::Input {
+                event,
+                caps_lock: None,
+            };
+            send_flow(&a, &b_id, token, packet).await.unwrap();
+        }
+        no_visit_left(&a, &a_id, &b, &b_id).await;
+        tokio::time::sleep(late).await;
+        b.clipboard.write(copy(format!("b{visit}"))).await.unwrap();
+        arrives(a.clone(), format!("b{visit}")).await;
+    }
+    let before = [a.clipboard.sequence(), b.clipboard.sequence()];
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!([a.clipboard.sequence(), b.clipboard.sequence()], before);
+    // The last visit is over: neither its token nor its follower is alive.
+    assert!(release_flow_control(&a, &b_id, token).await.is_err());
+    for core in [&a, &b] {
+        assert!(core.warnings.lock().unwrap().is_empty());
+    }
+    disconnect(&a, &b_id).unwrap();
+}
+
+#[tokio::test]
+async fn rapid_handoffs_over_an_authenticated_link() {
+    let a_dir = tempfile::tempdir().unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let (a, a_id, b, b_id) = paired(a_dir.path(), b_dir.path()).await;
     assert!(
         flow_start(&b, &a_id, Uuid::new_v4(), FlowEdge::Right, 0.5, false)
             .await
@@ -145,15 +250,7 @@ async fn rapid_handoffs_over_an_authenticated_link() {
                 }
             }
         }
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while crate::input::active_with(sender, target)
-                || crate::input::active_with(receiver, origin)
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("both computers must release this visit without Repair connection");
+        no_visit_left(sender, origin, receiver, target).await;
         if visit % 12 > 1 {
             let input = receiver.input.lock().unwrap();
             let measurement = input.last_return.as_ref().expect("confirmed return timing");
