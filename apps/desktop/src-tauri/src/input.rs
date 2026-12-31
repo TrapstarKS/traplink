@@ -522,6 +522,12 @@ impl InputState {
             .or_else(|| self.receiving.as_ref().map(|r| r.peer.as_str()))
             .or_else(|| self.flow.switch.peer())
     }
+    /// Whether the pointer of `peer` is here in this visit.
+    pub(crate) fn hosts(&self, peer: &str, session: Option<Uuid>) -> bool {
+        self.receiving
+            .as_ref()
+            .is_some_and(|receiver| receiver.matches(peer, session))
+    }
     pub(crate) fn acknowledge_stop(&mut self, peer: &str, token: Uuid) -> Option<Ended> {
         if let Some(start) = self
             .receiving

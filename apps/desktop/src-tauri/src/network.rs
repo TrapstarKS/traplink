@@ -30,8 +30,9 @@ use tokio::{
 use uuid::Uuid;
 
 mod follow;
-pub(crate) use follow::{follow_clipboard, Departure};
-pub use follow::{ClipboardFollow, CopyStatus};
+pub(crate) use follow::{control_came_home, follow_clipboard, sharing_ended, Departure};
+use follow::{Arriving, Verdict};
+pub use follow::{ClipboardFollow, CopyStatus, Share, Stay};
 
 const MAX_FRAME: usize = 65_535;
 const MAX_FILE: u64 = 128 * 1024 * 1024;
@@ -235,8 +236,8 @@ fn take_refusal(refused: &Mutex<VecDeque<(String, String)>>, request: &str) -> O
 /// Clipboard work in flight on one connection.
 #[derive(Default)]
 pub(crate) struct ClipboardActivity {
-    /// The peer is sending a copied file list or image that is not on the clipboard yet.
-    incoming: AtomicBool,
+    /// A copy the peer is sending that is not on the clipboard yet.
+    incoming: Mutex<Option<Arriving>>,
     /// An automatic share to the peer is running.
     outgoing: AtomicBool,
 }
@@ -245,11 +246,6 @@ pub(crate) struct ClipboardActivity {
 struct AutomaticShare(Arc<ClipboardActivity>);
 impl AutomaticShare {
     fn begin(activity: &Arc<ClipboardActivity>) -> Option<Self> {
-        // The copy that is still arriving is newer than this computer's
-        // clipboard. Sending now would overwrite the peer's newer copy.
-        if activity.incoming.load(Ordering::SeqCst) {
-            return None;
-        }
         activity
             .outgoing
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -278,47 +274,22 @@ const INVITE_OVER: &str = "Pairing invitation was cancelled or expired.";
 const SAVING: Duration = Duration::from_secs(10 * 60);
 /// The reply to an automatic share that would replace something newer.
 const NEWER_COPY: &str = "The other computer has a newer copy.";
+/// The reply to a long copy that does not need to travel again.
+const ALREADY_THERE: &str = "The other computer already has this copy.";
+/// An app changes the clipboard while TrapLink reads it.
+const CHANGING: &str = "The clipboard is changing.";
 /// Refuses a clipboard from `id` while this computer's automatic share to it
-/// runs. Switching back quickly would otherwise swap the two clipboards: the
-/// peer's older copy lands here before this copy reaches the peer.
-fn refuse_while_sharing(core: &Core, id: &str) -> Result<(), String> {
+/// runs, unless it is clear which one is newer. Switching back quickly would
+/// otherwise swap the two clipboards: the peer's older copy lands here before
+/// this copy reaches the peer.
+fn refuse_while_sharing(core: &Core, id: &str, share: Option<Share>) -> Result<(), String> {
     match session(core, id) {
-        Ok(link) if link.clipboard.outgoing.load(Ordering::SeqCst) => {
+        Ok(link)
+            if !follow::in_order(core, share) && link.clipboard.outgoing.load(Ordering::SeqCst) =>
+        {
             Err(SHARING_OWN_CLIPBOARD.into())
         }
         _ => Ok(()),
-    }
-}
-
-/// What a sharing computer knows about the copy it sends when control moves.
-/// Send clipboard and older peers leave it out: that copy is taken as it is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Share {
-    /// Copied on that computer since this one last got its clipboard.
-    New,
-    /// Nothing was copied there since: this computer got it before, or it was
-    /// there before control arrived. A copy of this computer's own is newer.
-    Known,
-}
-
-/// Tells whether this clipboard, given its change counter, holds something
-/// newer than the copy `id` shares. `started` is the counter from before a
-/// longer transfer.
-fn newer_copy_here(
-    core: &Core,
-    id: &str,
-    share: Option<Share>,
-    started: Option<u64>,
-) -> impl Fn(Option<u64>) -> bool + Send + 'static {
-    let arrived = follow::arrival(core);
-    let synced = core.clipboard_sync.sequence(id);
-    move |now| {
-        let (Some(share), Some(now)) = (share, now) else {
-            return false;
-        };
-        let changed = |since: Option<u64>| since.is_some_and(|since| since != now);
-        changed(arrived) || changed(started) || (share == Share::Known && synced != Some(now))
     }
 }
 
@@ -443,7 +414,16 @@ impl ClipboardLedger {
                 .is_some_and(|p| p.settled && p.sequence == Some(sequence))
         })
     }
+    /// Whether `peer` got other content while the clipboard stayed the same.
+    fn outdated(&self, peer: &str, digest: &ClipboardDigest, sequence: u64) -> bool {
+        self.0.lock().is_ok_and(|peers| {
+            peers
+                .get(peer)
+                .is_some_and(|p| p.sequence == Some(sequence) && !p.synced.contains(digest))
+        })
+    }
     /// The change counter after the last transfer with `peer`.
+    #[cfg(test)]
     fn sequence(&self, peer: &str) -> Option<u64> {
         self.0.lock().ok()?.get(peer)?.sequence
     }
@@ -703,6 +683,9 @@ pub enum Wire {
         edge: FlowEdge,
         entry: f64,
         clipboard: bool,
+        /// Puts what is copied during the visit in order with other copies.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stay: Option<Stay>,
     },
     FlowReturn {
         entry: f64,
@@ -1699,9 +1682,8 @@ enum Staging {
 }
 struct IncomingFile {
     clipboard: Option<ClipboardFormat>,
-    share: Option<Share>,
-    /// The clipboard's change counter when the transfer started.
-    started: Option<u64>,
+    /// What a shared copy is judged by, here at the start and until the end.
+    arriving: Arriving,
     staging: Staging,
     destination: PathBuf,
     received: u64,
@@ -1786,8 +1768,19 @@ mod test_hold {
 fn settle_transfer(core: &Core, id: &str, result: &Result<(), String>) {
     match result {
         Ok(()) => core.transfer_status(id, "complete"),
-        Err(error) if error == NEWER_COPY => core.forget_transfer(id),
+        Err(error) if [NEWER_COPY, ALREADY_THERE, CHANGING].contains(&error.as_str()) => {
+            core.forget_transfer(id);
+        }
         Err(_) => core.transfer_status(id, "failed"),
+    }
+}
+/// The sender stopped. What a switch shares then makes way for a newer copy,
+/// or the sender says what went wrong. Neither is a failed transfer here.
+fn given_up(core: &Core, id: &str, file: &IncomingFile) {
+    if file.arriving.share.is_some() {
+        core.forget_transfer(id);
+    } else {
+        core.transfer_status(id, "failed");
     }
 }
 struct OutgoingTransferGuard {
@@ -1875,8 +1868,8 @@ async fn incoming(
 ) -> Option<Wire> {
     match wire {
         Wire::FileAbort { request } => {
-            if files.remove(&request).is_some() {
-                core.transfer_status(&request, "failed");
+            if let Some(file) = files.remove(&request) {
+                given_up(core, &request, &file);
             }
             None
         }
@@ -1914,11 +1907,12 @@ async fn incoming(
             edge,
             entry,
             clipboard,
+            stay,
         } => {
             let started =
                 crate::input::start_flow_receiving(core, &peer.id, session, edge, entry, clipboard);
             if started.is_ok() {
-                core.clipboard_follow.arrived(core.clipboard.sequence());
+                follow::control_arrived(core, &peer.id, session, stay);
             }
             Some(Wire::Ack {
                 request,
@@ -1935,8 +1929,12 @@ async fn incoming(
             text,
             share,
         } => {
-            let result = match accept_clipboard_text(core, &peer.id, &text) {
-                Ok(()) => write_clipboard_text(core, &peer.id, text, share, None).await,
+            let result = match accept_clipboard_text(core, &peer.id, &text, share) {
+                Ok(()) => {
+                    let started = follow::copy_here(core);
+                    let arriving = Arriving { share, started };
+                    write_clipboard_text(core, &peer.id, text, arriving).await
+                }
                 Err(error) => Err(error),
             };
             if let (Some(_), Err(error)) = (share, &result) {
@@ -1954,7 +1952,8 @@ async fn incoming(
             name,
             bytes,
         } => {
-            let started = core.clipboard.sequence();
+            let started = clipboard.as_ref().and_then(|_| follow::copy_here(core));
+            let arriving = Arriving { share, started };
             // Only copies that came by themselves get a status.
             let content = clipboard.as_ref().filter(|_| share.is_some());
             let content = content.map(ClipboardFormat::content);
@@ -1962,11 +1961,8 @@ async fn incoming(
                 permit_transfer(core, &peer.id, clipboard.as_ref())?;
                 if let Some(format) = &clipboard {
                     format.validate(bytes)?;
-                    refuse_while_sharing(core, &peer.id)?;
-                    let newer = newer_copy_here(core, &peer.id, share, None);
-                    if newer(started) && !core.clipboard.is_empty() {
-                        return Err(NEWER_COPY.into());
-                    }
+                    refuse_while_sharing(core, &peer.id, share)?;
+                    give_way(core, &peer.id, &arriving)?;
                 }
                 Uuid::parse_str(&request).map_err(|_| "Invalid transfer ID.")?;
                 let name = safe_file_name(&name)?;
@@ -2001,8 +1997,7 @@ async fn incoming(
                     request.clone(),
                     IncomingFile {
                         clipboard,
-                        share,
-                        started,
+                        arriving,
                         staging,
                         destination,
                         received: 0,
@@ -2034,6 +2029,9 @@ async fn incoming(
             let result: Result<(), String> = async {
                 let file = files.get_mut(&request).ok_or("Unknown transfer.")?;
                 permit_transfer(core, &peer.id, file.clipboard.as_ref())?;
+                if file.clipboard.is_some() {
+                    give_way(core, &peer.id, &file.arriving)?;
+                }
                 let bytes = STANDARD.decode(data).map_err(|_| "Invalid file block.")?;
                 if bytes.len() > CHUNK || file.received + bytes.len() as u64 > file.expected {
                     return Err("File exceeds the declared size.".into());
@@ -2053,8 +2051,12 @@ async fn incoming(
             }
             .await;
             if let Err(error) = result {
-                files.remove(&request);
-                core.transfer_status(&request, "failed");
+                let file = files.remove(&request);
+                let shared = file.filter(|file| file.arriving.share.is_some());
+                if let Some(format) = shared.as_ref().and_then(|file| file.clipboard.as_ref()) {
+                    follow::refused(core, &peer.id, format.content(), &error);
+                }
+                settle_transfer(core, &request, &Err(error.clone()));
                 return Some(Wire::Ack {
                     request,
                     error: Some(error),
@@ -2066,7 +2068,7 @@ async fn incoming(
             let staged = files.remove(&request);
             let content = staged.as_ref().and_then(|file| {
                 let format = file.clipboard.as_ref()?;
-                file.share.map(|_| format.content())
+                file.arriving.share.map(|_| format.content())
             });
             let result: Result<(), String> = async {
                 let mut file = staged.ok_or("Unknown transfer.")?;
@@ -2076,7 +2078,7 @@ async fn incoming(
                 }
                 #[cfg(test)]
                 test_hold::wait(&file.destination).await;
-                let newer = newer_copy_here(core, &peer.id, file.share, file.started);
+                let arriving = file.arriving;
                 let temporary = match &mut file.staging {
                     Staging::Memory(bytes) => {
                         let bytes = std::mem::take(bytes);
@@ -2084,16 +2086,9 @@ async fn incoming(
                         if matches!(format, ClipboardFormat::Text) {
                             let text = String::from_utf8(bytes)
                                 .map_err(|_| "The received text is invalid.")?;
-                            return write_clipboard_text(
-                                core,
-                                &peer.id,
-                                text,
-                                file.share,
-                                file.started,
-                            )
-                            .await;
+                            return write_clipboard_text(core, &peer.id, text, arriving).await;
                         }
-                        return finish_picture(core, &peer.id, bytes, format, newer).await;
+                        return finish_picture(core, &peer.id, bytes, format, arriving).await;
                     }
                     Staging::Disk {
                         file: handle,
@@ -2110,7 +2105,7 @@ async fn incoming(
                     }
                 };
                 if let Some(format) = &file.clipboard {
-                    return finish_clipboard(core, &peer.id, &temporary, format, newer).await;
+                    return finish_clipboard(core, &peer.id, &temporary, format, arriving).await;
                 }
                 let destination = file.destination.clone();
                 tokio::task::spawn_blocking(move || {
@@ -2141,23 +2136,65 @@ async fn incoming(
 }
 
 /// Checks text the peer shares before it is written.
-fn accept_clipboard_text(core: &Core, id: &str, text: &str) -> Result<(), String> {
+fn accept_clipboard_text(
+    core: &Core,
+    id: &str,
+    text: &str,
+    share: Option<Share>,
+) -> Result<(), String> {
     permit(core, id, false)?;
-    refuse_while_sharing(core, id)?;
+    refuse_while_sharing(core, id, share)?;
     if text.len() <= MAX_CLIPBOARD {
         Ok(())
     } else {
         Err("Clipboard text exceeds 24 KiB.".into())
     }
 }
-/// Writes text the peer shared. The permission is checked again because the
-/// write can finish after the user turned sharing off or the peer left.
+/// Refuses a shared copy that does not have to travel (on).
+fn give_way(core: &Core, id: &str, arriving: &Arriving) -> Result<(), String> {
+    match follow::judge(core, id, arriving) {
+        // A clipboard that was only emptied holds nothing worth keeping.
+        Verdict::Keep if !core.clipboard.is_empty() => {
+            core.clipboard_follow.gave_way(arriving.share);
+            Err(NEWER_COPY.into())
+        }
+        Verdict::Same => Err(ALREADY_THERE.into()),
+        _ => Ok(()),
+    }
+}
+/// Puts a copy from `id` on the clipboard, unless the clipboard has a newer
+/// one. Another app can hold the clipboard for a while. Until it lets go, the
+/// user can copy something else, turn sharing off or remove the peer.
+async fn write_copy(
+    core: &Arc<Core>,
+    id: &str,
+    format: ClipboardFormat,
+    content: crate::clipboard::Content,
+    arriving: Arriving,
+) -> Result<Option<u64>, String> {
+    let newer = {
+        let (core, id) = (core.clone(), id.to_owned());
+        move |counter: Option<u64>| {
+            permit_transfer(&core, &id, Some(&format))?;
+            Ok(follow::judge_at(&core, &id, &arriving, counter) == Verdict::Keep)
+        }
+    };
+    let writing = core.clipboard_follow.write();
+    let written = core.clipboard.write_unless(content, newer).await?;
+    let Written::Done(counter) = written else {
+        core.clipboard_follow.gave_way(arriving.share);
+        return Err(NEWER_COPY.into());
+    };
+    core.clipboard_follow.took(id, arriving.share, counter);
+    drop(writing);
+    Ok(counter)
+}
+/// Writes text the peer shared.
 async fn write_clipboard_text(
     core: &Arc<Core>,
     id: &str,
     text: String,
-    share: Option<Share>,
-    started: Option<u64>,
+    arriving: Arriving,
 ) -> Result<(), String> {
     #[cfg(test)]
     if let Ok(folder) = receive_folder(core) {
@@ -2167,23 +2204,21 @@ async fn write_clipboard_text(
     let digest = ClipboardDigest::Text(hash_bytes(text.as_bytes()));
     // Writing the same text again would only strip the formatting that the
     // app it was copied from put next to it.
-    if core
-        .clipboard_sync
-        .holds(id, &digest, core.clipboard.sequence())
-    {
+    let counter = core.clipboard.sequence();
+    if core.clipboard_sync.holds(id, &digest, counter) {
+        if follow::judge(core, id, &arriving) == Verdict::Take {
+            core.clipboard_follow.took(id, arriving.share, counter);
+        }
         return Ok(());
     }
-    let newer = newer_copy_here(core, id, share, started);
-    let written = core
-        .clipboard
-        .write_unless(crate::clipboard::Content::Text(text), newer)
-        .await?;
-    let Written::Done(sequence) = written else {
-        return Err(NEWER_COPY.into());
-    };
+    if follow::judge(core, id, &arriving) == Verdict::Same {
+        return Ok(());
+    }
+    let content = crate::clipboard::Content::Text(text);
+    let counter = write_copy(core, id, ClipboardFormat::Text, content, arriving).await?;
     core.clipboard_sync
-        .record(id, vec![digest.clone()], true, Some((&digest, sequence)));
-    follow::received(core, id, digest.content(), sequence);
+        .record(id, vec![digest.clone()], true, Some((&digest, counter)));
+    follow::received(core, id, digest.content());
     Ok(())
 }
 
@@ -2191,7 +2226,7 @@ async fn write_clipboard_text(
 /// follows it all the same.
 fn control_released(core: &Arc<Core>, peer: &str, ended: Option<Ended>) {
     match ended {
-        Some(Ended::Visit) => core.clipboard_follow.arrived(core.clipboard.sequence()),
+        Some(Ended::Visit) => follow::control_came_home(core),
         Some(Ended::Receiving {
             owes_clipboard: true,
         }) if clipboard_permitted(core, peer) => {
@@ -2218,7 +2253,7 @@ fn incoming_input(
         FlowPacket::Return { entry } => {
             match crate::flow::returned(core, &peer.id, session, entry) {
                 Ok(true) => {
-                    core.clipboard_follow.arrived(core.clipboard.sequence());
+                    follow::control_came_home(core);
                     return Some(FlowPacket::Stop.into_wire(session));
                 }
                 Ok(false) => {}
@@ -2342,8 +2377,10 @@ async fn run_session(
     // wake up. Holds each transfer's ID and whether it is for the clipboard.
     type Started = (String, HashMap<String, IncomingFile>, Option<Wire>);
     let mut starts = tokio::task::JoinSet::<Started>::new();
-    let mut starting: HashMap<String, bool> = HashMap::new();
+    let mut starting: HashMap<String, Option<Arriving>> = HashMap::new();
     let mut clipboard_commits = 0usize;
+    // The copy that the clipboard commit under way is about.
+    let mut committing: Option<Arriving> = None;
     // Text writes count as clipboard work but not as file transfers.
     let mut text_commits = 0usize;
     let mut plain = Vec::new();
@@ -2365,12 +2402,12 @@ async fn run_session(
             break;
         }
         pending.retain(|_, result| !result.is_closed());
-        clipboard.incoming.store(
-            clipboard_commits > 0
-                || starting.values().any(|is_clipboard| *is_clipboard)
-                || files.values().any(|file| file.clipboard.is_some()),
-            Ordering::SeqCst,
-        );
+        if let Ok(mut incoming) = clipboard.incoming.lock() {
+            let staged = files.values().filter(|file| file.clipboard.is_some());
+            *incoming = committing
+                .or_else(|| starting.values().copied().flatten().next())
+                .or_else(|| staged.map(|file| file.arriving).next());
+        }
         tokio::select! {
             _ = cancel.changed() => break,
             _ = transfer_cleanup.tick() => expire_incoming(&core, &mut files, Instant::now()),
@@ -2389,7 +2426,10 @@ async fn run_session(
             Some(reply) = commits.join_next(), if !commits.is_empty() => {
                 match reply {
                     Ok((kind, Some(ack))) => {
-                        if kind != Commit::File { clipboard_commits -= 1; }
+                        if kind != Commit::File {
+                            clipboard_commits -= 1;
+                            committing = None;
+                        }
                         if kind == Commit::ClipboardText { text_commits -= 1; }
                         if write_wire(&mut writer, &mut noise, &ack).await.is_err() { break; }
                     }
@@ -2403,9 +2443,9 @@ async fn run_session(
                     if let Some(reply) = reply {
                         if write_wire(&mut writer, &mut noise, &reply).await.is_err() { break; }
                     }
-                } else if !staged.is_empty() {
+                } else if let Some(file) = staged.get(&request) {
                     // The sender gave up while the file was being created.
-                    core.transfer_status(&request, "failed");
+                    given_up(&core, &request, file);
                 }
             }
             next = frames.recv() => {
@@ -2441,7 +2481,10 @@ async fn run_session(
                         if let Some(file) = files.remove(&request) {
                             let is_clipboard = file.clipboard.is_some();
                             if !is_clipboard || clipboard_commits == 0 {
-                                clipboard_commits += usize::from(is_clipboard);
+                                if is_clipboard {
+                                    clipboard_commits += 1;
+                                    committing = Some(file.arriving);
+                                }
                                 let kind = if is_clipboard { Commit::Clipboard } else { Commit::File };
                                 let (core, peer) = (core.clone(), peer.clone());
                                 commits.spawn(async move {
@@ -2464,7 +2507,11 @@ async fn run_session(
                         if write_wire(&mut writer, &mut noise, &reply).await.is_err() { break; }
                     }
                     Wire::FileStart { clipboard, share, request, name, bytes } => {
-                        starting.insert(request.clone(), clipboard.is_some());
+                        let arriving = clipboard.as_ref().map(|_| Arriving {
+                            share,
+                            started: follow::copy_here(&core),
+                        });
+                        starting.insert(request.clone(), arriving);
                         let (core, peer) = (core.clone(), peer.clone());
                         starts.spawn(async move {
                             let mut staged = HashMap::new();
@@ -2477,22 +2524,30 @@ async fn run_session(
                     Wire::Clipboard { request, text, share } => {
                         // Another app may hold the clipboard for a while. Keep
                         // injecting input while the text is written. Trade-off: a
-                        // paste that arrives within that wait (up to about 100 ms)
-                        // can still paste the previous text.
-                        let accepted = accept_clipboard_text(&core, &peer.id, &text).and_then(|()| {
+                        // paste that arrives within that wait can still paste the
+                        // previous text.
+                        let arriving = Arriving { share, started: follow::copy_here(&core) };
+                        let accepted = accept_clipboard_text(&core, &peer.id, &text, share).and_then(|()| {
                             if clipboard_commits == 0 { Ok(()) } else { Err(FINISHING_CLIPBOARD.to_string()) }
                         });
                         match accepted {
                             Ok(()) => {
                                 clipboard_commits += 1;
                                 text_commits += 1;
+                                committing = Some(arriving);
                                 let (core, id) = (core.clone(), peer.id.clone());
                                 commits.spawn(async move {
-                                    let error = write_clipboard_text(&core, &id, text, share, None).await.err();
+                                    let error = write_clipboard_text(&core, &id, text, arriving).await.err();
+                                    if let (Some(_), Some(error)) = (share, &error) {
+                                        follow::refused(&core, &id, "text", error);
+                                    }
                                     (Commit::ClipboardText, Some(Wire::Ack { request, error }))
                                 });
                             }
                             Err(error) => {
+                                if share.is_some() {
+                                    follow::refused(&core, &peer.id, "text", &error);
+                                }
                                 let reply = Wire::Ack { request, error: Some(error) };
                                 if write_wire(&mut writer, &mut noise, &reply).await.is_err() { break; }
                             }
@@ -2548,7 +2603,9 @@ async fn run_session(
         }
     }
     release_transfers(&core, files, commits);
-    clipboard.incoming.store(false, Ordering::SeqCst);
+    if let Ok(mut incoming) = clipboard.incoming.lock() {
+        *incoming = None;
+    }
     for (_, result) in pending {
         let _ = result.send(Err(DISCONNECTED.into()));
     }
@@ -2608,7 +2665,10 @@ async fn request_within(session: &Session, message: Wire, limit: Duration) -> Re
         .map_err(|_| "Peer did not acknowledge the request.".to_string())?
 }
 pub async fn send_clipboard(core: Arc<Core>, id: &str) -> Result<(), String> {
-    offer_clipboard(core, id, None).await.map(|_| ())
+    if let Some(digest) = offer_clipboard(core.clone(), id, None).await? {
+        follow::reached(&core, id, digest.content());
+    }
+    Ok(())
 }
 
 /// A share that control moving started, rather than Send clipboard.
@@ -2616,12 +2676,6 @@ struct Automatic<'a> {
     departure: Departure,
     /// What this departure already brought to the peer.
     delivered: Option<&'a ClipboardDigest>,
-}
-struct Offered {
-    /// What the peer has now, unless it had it before.
-    sent: Option<ClipboardDigest>,
-    /// The change counter that belongs to the offered copy.
-    sequence: Option<u64>,
 }
 
 /// Sends the clipboard as a switch does, or skips what the peer holds.
@@ -2637,31 +2691,26 @@ async fn send_clipboard_content(
     });
     offer_clipboard(core, id, automatic)
         .await
-        .map(|offered| offered.sent.is_some())
+        .map(|sent| sent.is_some())
 }
 
 /// Sends the clipboard and records it as held by both computers. An
-/// `automatic` share skips content the peer already holds.
+/// `automatic` share skips content the peer already holds. Returns what the
+/// peer has now, unless there was nothing to send.
 async fn offer_clipboard(
     core: Arc<Core>,
     id: &str,
     automatic: Option<Automatic<'_>>,
-) -> Result<Offered, String> {
+) -> Result<Option<ClipboardDigest>, String> {
     permit(&core, id, false)?;
     let session = session(&core, id)?;
     use crate::clipboard::Content;
     // Reading a picture decodes and hashes the whole bitmap. Skip that while
     // the clipboard has not changed since it held the picture both share.
     if automatic.is_some() {
-        if let Some(sequence) = core
-            .clipboard
-            .sequence()
-            .filter(|sequence| core.clipboard_sync.unchanged(id, *sequence))
-        {
-            return Ok(Offered {
-                sent: None,
-                sequence: Some(sequence),
-            });
+        let sequence = core.clipboard.sequence();
+        if sequence.is_some_and(|sequence| core.clipboard_sync.unchanged(id, sequence)) {
+            return Ok(None);
         }
     }
     let rich = session.protocol >= crate::link::RICH_CLIPBOARD;
@@ -2671,7 +2720,36 @@ async fn offer_clipboard(
     } else {
         MAX_CLIPBOARD
     };
-    let (content, sequence) = core.clipboard.read_with_sequence(rich, text_limit).await?;
+    let mut rendered: Option<(u64, Option<Content>)> = None;
+    let (content, sequence) = loop {
+        let (content, counters) = core.clipboard.read_with_counters(rich, text_limit).await?;
+        match counters {
+            // Another copy came in between, or the app that copied rendered
+            // it only now. What a second read finds tells which.
+            Some((before, after)) if before != after && rendered.is_none() => {
+                rendered = Some((before, content));
+            }
+            Some((before, after)) if before != after => return Err(CHANGING.into()),
+            _ => {
+                let sequence = counters.map(|(_, after)| after);
+                if let (Some((before, first)), Some(after)) = (rendered, sequence) {
+                    if first == content {
+                        core.clipboard_follow.rendered(before, after);
+                    }
+                }
+                break (content, sequence);
+            }
+        }
+    };
+    let describe = || match (&automatic, sequence) {
+        (Some(automatic), Some(counter)) => {
+            follow::describe(&core, id, automatic.departure, counter)
+                .ok_or(CHANGING)
+                .map(Some)
+        }
+        _ => Ok(None),
+    };
+    let mut share = describe()?;
     // Content that this departure delivered, or that both computers hold
     // since an earlier transfer, is not sent again.
     let skipped = |digest: &ClipboardDigest| {
@@ -2679,17 +2757,13 @@ async fn offer_clipboard(
             share.delivered == Some(digest) || core.clipboard_sync.is_synced(id, digest, sequence)
         })
     };
-    let share = |digest: &ClipboardDigest| {
-        let share = automatic.as_ref().filter(|_| follows)?;
-        let known = core.clipboard_sync.holds(id, digest, sequence)
-            || (share.departure == Departure::Return
-                && sequence.is_some()
-                && follow::arrival(&core) == sequence);
-        Some(if known { Share::Known } else { Share::New })
-    };
-    let nothing_sent = Offered {
-        sent: None,
-        sequence,
+    // Tells what the peer made of the copy, and passes the answer on.
+    let answered = |share: Option<Share>, result: Result<(), String>| {
+        let refusal = result.as_ref().err().map(String::as_str);
+        if let (Some(share), None | Some(NEWER_COPY | ALREADY_THERE)) = (share, refusal) {
+            core.clipboard_follow.dealt_with(id, share.copy);
+        }
+        result
     };
     let content = content.ok_or(NO_CONTENT)?;
     if !rich && !matches!(content, Content::Text(_)) {
@@ -2708,7 +2782,7 @@ async fn offer_clipboard(
                 }
                 let digest = ClipboardDigest::Text(hash_bytes(text.as_bytes()));
                 if skipped(&digest) {
-                    return Ok(nothing_sent);
+                    return Ok(None);
                 }
                 let mut long = None;
                 if text.len() > MAX_CLIPBOARD {
@@ -2717,14 +2791,14 @@ async fn offer_clipboard(
                     let wire = Wire::Clipboard {
                         request: Uuid::new_v4().to_string(),
                         text,
-                        share: share(&digest),
+                        share: share.filter(|_| follows),
                     };
                     // Control characters take up to six bytes in a message.
                     let encoded =
                         serde_json::to_vec(&wire).map_err(|_| "Invalid clipboard text.")?;
                     if encoded.len() + 16 <= MAX_FRAME {
                         permit(&core, id, false)?;
-                        request(&session, wire).await?;
+                        answered(share, request(&session, wire).await)?;
                     } else if let (true, Wire::Clipboard { text, .. }) = (follows, wire) {
                         long = Some(text);
                     } else {
@@ -2738,10 +2812,7 @@ async fn offer_clipboard(
                         false,
                         Some((&digest, sequence)),
                     );
-                    return Ok(Offered {
-                        sent: Some(digest),
-                        sequence,
-                    });
+                    return Ok(Some(digest));
                 };
                 let bytes = text.len() as u64;
                 (
@@ -2787,7 +2858,13 @@ async fn offer_clipboard(
                 }
                 let digest = ClipboardDigest::Files(sources);
                 if skipped(&digest) {
-                    return Ok(nothing_sent);
+                    return Ok(None);
+                }
+                if sequence.is_some_and(|now| core.clipboard_sync.outdated(id, &digest, now)) {
+                    // The user edited a file since. The peer has this copy,
+                    // but not what is in it now.
+                    core.clipboard_follow.edited();
+                    share = describe()?;
                 }
                 (ClipboardFormat::Files(entries), reader, total, digest)
             }
@@ -2800,7 +2877,7 @@ async fn offer_clipboard(
                 raw.validate(rgba.len() as u64)?;
                 let (rgba, digest) = image_digest(width, height, rgba).await?;
                 if skipped(&digest) {
-                    return Ok(nothing_sent);
+                    return Ok(None);
                 }
                 // Older peers only understand raw RGBA.
                 let (format, payload) = if session.protocol >= crate::link::PNG_CLIPBOARD {
@@ -2826,23 +2903,24 @@ async fn offer_clipboard(
     if automatic.is_some() {
         core.clipboard_follow.sending(id, digest.content());
     }
-    let share = share(&digest);
-    send_stream(
+    let sent = send_stream(
         core.clone(),
         id,
         session,
         reader,
         "Clipboard".into(),
         bytes,
-        Some((format, share)),
+        Some((format, share.filter(|_| follows))),
     )
-    .await?;
+    .await;
+    let there = matches!(&sent, Err(error) if error == ALREADY_THERE);
+    match answered(share, sent.map(|_| ())) {
+        Err(error) if !there => return Err(error),
+        _ => {}
+    }
     core.clipboard_sync
         .record(id, vec![digest.clone()], false, Some((&digest, sequence)));
-    Ok(Offered {
-        sent: Some(digest),
-        sequence,
-    })
+    Ok(Some(digest))
 }
 pub async fn set_control(core: Arc<Core>, id: &str, enabled: bool) -> Result<(), String> {
     let session = session(&core, id)?;
@@ -2945,7 +3023,7 @@ async fn flow_start(
     clipboard: bool,
 ) -> Result<(), String> {
     let session = session(core, id)?;
-    flow_start_on(&session, token, edge, entry, clipboard).await
+    flow_start_on(&session, token, edge, entry, clipboard, None).await
 }
 pub(super) async fn flow_start_on(
     session: &Session,
@@ -2953,6 +3031,7 @@ pub(super) async fn flow_start_on(
     edge: FlowEdge,
     entry: f64,
     clipboard: bool,
+    stay: Option<Stay>,
 ) -> Result<(), String> {
     crate::flow::validate_entry(entry)?;
     request(
@@ -2963,6 +3042,7 @@ pub(super) async fn flow_start_on(
             edge,
             entry,
             clipboard,
+            stay: stay.filter(|_| session.protocol >= crate::link::CLIPBOARD_FOLLOWS),
         },
     )
     .await
@@ -3101,7 +3181,7 @@ async fn finish_clipboard(
     id: &str,
     staged: &Path,
     format: &ClipboardFormat,
-    newer: impl Fn(Option<u64>) -> bool + Send + 'static,
+    arriving: Arriving,
 ) -> Result<(), String> {
     use crate::clipboard::Content;
     match format {
@@ -3111,15 +3191,12 @@ async fn finish_clipboard(
                 .map_err(|_| "Cannot read received image.")?;
             format.validate(rgba.len() as u64)?;
             let (rgba, digest) = image_digest(*width, *height, rgba).await?;
-            permit_transfer(core, id, Some(format))?;
             let picture = Content::Image {
                 width: *width,
                 height: *height,
                 rgba,
             };
-            let Written::Done(sequence) = core.clipboard.write_unless(picture, newer).await? else {
-                return Err(NEWER_COPY.into());
-            };
+            let sequence = write_copy(core, id, format.clone(), picture, arriving).await?;
             record_received(core, id, Some(digest), "picture", sequence).await;
             Ok(())
         }
@@ -3155,14 +3232,8 @@ async fn finish_clipboard(
             // The clipboard points into this folder, so it must outlive the
             // handle. Anything that fails from here removes it explicitly.
             let kept = directory.keep();
-            let written = core
-                .clipboard
-                .write_unless(Content::Files(paths.clone()), newer)
-                .await
-                .and_then(|written| match written {
-                    Written::Done(sequence) => Ok(sequence),
-                    Written::KeptNewer => Err(NEWER_COPY.into()),
-                });
+            let content = Content::Files(paths.clone());
+            let written = write_copy(core, id, format.clone(), content, arriving).await;
             let sequence = match written {
                 Ok(sequence) => sequence,
                 Err(error) => {
@@ -3189,7 +3260,7 @@ async fn finish_picture(
     id: &str,
     png: Vec<u8>,
     format: &ClipboardFormat,
-    newer: impl Fn(Option<u64>) -> bool + Send + 'static,
+    arriving: Arriving,
 ) -> Result<(), String> {
     let ClipboardFormat::Png { width, height } = *format else {
         return Err("Invalid clipboard dimensions, file list or size (maximum 128 MiB).".into());
@@ -3202,15 +3273,12 @@ async fn finish_picture(
     let decoded = ClipboardFormat::Image { width, height };
     decoded.validate(rgba.len() as u64)?;
     let (rgba, digest) = image_digest(width, height, rgba).await?;
-    permit_transfer(core, id, Some(format))?;
     let picture = crate::clipboard::Content::Image {
         width,
         height,
         rgba,
     };
-    let Written::Done(sequence) = core.clipboard.write_unless(picture, newer).await? else {
-        return Err(NEWER_COPY.into());
-    };
+    let sequence = write_copy(core, id, format.clone(), picture, arriving).await?;
     record_received(core, id, Some(digest), "picture", sequence).await;
     Ok(())
 }
@@ -3227,11 +3295,11 @@ async fn record_received(
     sequence: Option<u64>,
 ) {
     let mut synced: Vec<ClipboardDigest> = received.into_iter().collect();
-    if let Ok((Some(content), read)) = core.clipboard.read_with_sequence(true, MAX_LONG_TEXT).await
+    if let Ok((Some(content), read)) = core.clipboard.read_with_counters(true, MAX_LONG_TEXT).await
     {
         // With another counter this is already somebody's next copy, which
         // the peer does not have.
-        if read == sequence {
+        if read == sequence.map(|sequence| (sequence, sequence)) {
             if let Some(digest) = content_digest(content).await {
                 if !synced.contains(&digest) {
                     synced.push(digest);
@@ -3246,7 +3314,7 @@ async fn record_received(
         true,
         current.as_ref().map(|digest| (digest, sequence)),
     );
-    follow::received(core, id, content, sequence);
+    follow::received(core, id, content);
 }
 
 pub async fn send_file(core: Arc<Core>, id: &str, path: &Path) -> Result<Transfer, String> {
@@ -3277,6 +3345,7 @@ async fn send_stream(
     copied: Option<(ClipboardFormat, Option<Share>)>,
 ) -> Result<Transfer, String> {
     let (clipboard, share) = copied.unzip();
+    let share = share.flatten();
     let peer_name = core
         .data
         .lock()
@@ -3313,7 +3382,7 @@ async fn send_stream(
             Wire::FileStart {
                 request: transfer.id.clone(),
                 clipboard: clipboard.clone(),
-                share: share.flatten(),
+                share,
                 name,
                 bytes,
             },
@@ -3326,6 +3395,11 @@ async fn send_stream(
         let mut total = 0u64;
         loop {
             permit_transfer(&core, id, clipboard.as_ref())?;
+            // The user copied something else in the meantime. That should not
+            // have to wait for the rest of this one.
+            if share.is_some_and(|share| follow::replaced(&core, share)) {
+                return Err(CHANGING.into());
+            }
             // The receiver can refuse a transfer it accepted, for example when
             // its disk is full or the user turned sharing off. Stop sending.
             if let Some(error) = take_refusal(&session.refused, &transfer.id) {
@@ -3392,6 +3466,7 @@ mod tests {
 
     mod follow;
     mod links;
+    mod order;
 
     #[test]
     fn rediscovery_scans_current_subnets_without_self_or_stale_address() {
@@ -3735,7 +3810,13 @@ mod tests {
 
     #[tokio::test]
     async fn flow_starts_use_the_peer_protocol_and_keep_the_legacy_wire_shape() {
-        for protocol in [crate::consent::PROTOCOL, crate::link::SCOPED_FLOW] {
+        let protocols = [
+            crate::consent::PROTOCOL,
+            crate::link::SCOPED_FLOW,
+            crate::link::CLIPBOARD_FOLLOWS,
+        ];
+        let stay = ClipboardFollow::default().set_off();
+        for protocol in protocols {
             let (tx, mut rx) = mpsc::channel(1);
             let (cancel, _) = watch::channel(false);
             let link = Session {
@@ -3743,13 +3824,15 @@ mod tests {
                 ..Session::new(tx, cancel, Uuid::new_v4())
             };
             let token = Uuid::new_v4();
-            let start = flow_start_on(&link, token, FlowEdge::Right, 0.5, false);
+            let start = flow_start_on(&link, token, FlowEdge::Right, 0.5, false, stay);
             let ack = async {
                 let outgoing = rx.recv().await.unwrap();
                 let json = serde_json::to_value(&outgoing.message).unwrap();
                 assert_eq!(json["kind"], "flow_start");
                 assert_eq!(json["request"], token.to_string());
-                if protocol == crate::link::SCOPED_FLOW {
+                let numbered = protocol >= crate::link::CLIPBOARD_FOLLOWS;
+                assert_eq!(json.get("stay").is_some(), numbered);
+                if protocol >= crate::link::SCOPED_FLOW {
                     assert_eq!(json["session"], token.to_string());
                 } else {
                     assert!(json.get("session").is_none());
@@ -3891,6 +3974,7 @@ mod tests {
             edge: FlowEdge::Left,
             entry: 1.0,
             clipboard: false,
+            stay: None,
         };
         let (first, second) = (Uuid::new_v4(), Uuid::new_v4());
         assert!(matches!(
@@ -5145,7 +5229,7 @@ mod tests {
         // The newer copy never made it, so this one is due after all.
         remote.send(Wire::FileAbort { request }).await;
         assert_eq!(remote.take_text().await, "mine");
-        core.clipboard_follow.arrived(core.clipboard.sequence());
+        control_came_home(&core);
         remote.sync().await;
         let link = session(&core, &peer.id).unwrap();
         let share = AutomaticShare::begin(&link.clipboard).expect("nothing is arriving now");

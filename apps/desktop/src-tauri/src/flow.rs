@@ -1009,11 +1009,13 @@ impl FlowState {
     fn matches_session(&self, peer: &str, session: Uuid) -> bool {
         self.switch.peer() == Some(peer) && self.switch_id() == Some(session)
     }
-    /// Whether the pointer is on `peer` in this visit and the clipboard goes along.
+    /// Whether the pointer is on `peer` in this visit.
+    pub(super) fn is_on(&self, peer: &str, session: Uuid) -> bool {
+        self.forwarding() == Some(peer) && self.switch_id() == Some(session)
+    }
+    /// The same, and the clipboard goes along.
     pub(super) fn shares_clipboard(&self, peer: &str, session: Uuid) -> bool {
-        self.forwarding() == Some(peer)
-            && self.switch_id() == Some(session)
-            && self.peers.get(peer).is_some_and(|config| config.clipboard)
+        self.is_on(peer, session) && self.peers.get(peer).is_some_and(|config| config.clipboard)
     }
     pub(super) fn begin_switch(
         &mut self,
@@ -1891,9 +1893,10 @@ async fn complete_start(
     }) else {
         return;
     };
+    let stay = core.clipboard_follow.set_off();
     let result = tokio::time::timeout(
         Duration::from_secs(3),
-        crate::network::flow_start_on(&link, session, config.edge, entry, config.clipboard),
+        crate::network::flow_start_on(&link, session, config.edge, entry, config.clipboard, stay),
     )
     .await
     .unwrap_or_else(|_| Err("timeout: the other computer did not confirm Flow.".into()))
@@ -2007,7 +2010,7 @@ async fn end(core: &Core, peer: &str, session: Uuid, entry: Option<f64>, error: 
     if returned {
         platform::bring_shortcut_keys_home();
     }
-    core.clipboard_follow.arrived(core.clipboard.sequence());
+    crate::network::control_came_home(core);
     release_remote(core, peer, visit, releases).await;
 }
 
@@ -2202,10 +2205,14 @@ pub async fn configure(
         if let Err(error) = forget_saved(core, peer) {
             core.warning(error);
         }
+        crate::network::sharing_ended(core, peer);
         return Ok(status(core));
     }
     let config = FlowConfig::new(edge, mode, delay_ms, block_while_button, clipboard)?;
     arm(core, peer, config, false)?;
+    if !clipboard {
+        crate::network::sharing_ended(core, peer);
+    }
     if let Err(error) = save(core, peer, config) {
         core.warning(format!(
             "Flow is on, but it could not be saved for the next launch: {error}"
@@ -3791,25 +3798,24 @@ mod tests {
             // The app that copies is slower than the pointer.
             let copied = crate::clipboard::Content::Text("copied late".into());
             core.clipboard.write(copied).await.unwrap();
-            let state = core.input.lock().unwrap();
-            assert!(state.flow.last_error.is_none());
+            {
+                let state = core.input.lock().unwrap();
+                assert!(state.flow.last_error.is_none());
+                assert_eq!(state.flow.last_handoff.is_none(), retreat);
+                assert_eq!(state.busy(), !retreat);
+                let on = (!retreat).then_some(peer.as_str());
+                assert_eq!(state.flow.forwarding(), on);
+            }
             if retreat {
-                assert_eq!(state.flow.switch, Switch::Local);
-                assert!(!state.busy());
-                assert!(state.flow.last_handoff.is_none());
                 let stop = packets.try_recv().unwrap().message;
                 assert!(
                     matches!(stop, Wire::Flow { session, packet: FlowPacket::Stop } if session == token)
                 );
-                drop(state);
                 // The pointer stayed, and so does the copy.
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 assert!(packets.try_recv().is_err());
             } else {
-                assert_eq!(state.flow.forwarding(), Some(peer.as_str()));
-                assert!(state.flow.last_handoff.is_some());
                 assert!(packets.try_recv().is_err());
-                drop(state);
                 let shared = tokio::time::timeout(Duration::from_secs(2), packets.recv())
                     .await
                     .unwrap()

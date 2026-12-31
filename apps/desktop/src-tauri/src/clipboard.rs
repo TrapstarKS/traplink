@@ -25,7 +25,7 @@ pub(crate) enum Written {
     KeptNewer,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(crate) enum Content {
     Text(String),
     Files(Vec<std::path::PathBuf>),
@@ -55,6 +55,9 @@ pub(crate) struct Memory {
     reads: usize,
     /// How many of the next reads and writes find the clipboard open elsewhere.
     occupied: usize,
+    /// The next read moves the counter, see `read_with_counters`.
+    on_demand: bool,
+    when_free: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Clipboard {
@@ -74,6 +77,7 @@ impl Clipboard {
             let mut memory = memory.lock().unwrap();
             memory.formats = formats;
             memory.changes += 1;
+            memory.on_demand = false;
         }
     }
 
@@ -82,6 +86,32 @@ impl Clipboard {
     pub(crate) fn fill(&self, formats: Vec<Content>) {
         if let Self::Memory(memory) = self {
             memory.lock().unwrap().formats = formats;
+        }
+    }
+
+    /// Offers formats that the app renders when they are read.
+    #[cfg(test)]
+    pub(crate) fn offer_on_demand(&self, formats: Vec<Content>) {
+        self.offer(formats);
+        if let Self::Memory(memory) = self {
+            memory.lock().unwrap().on_demand = true;
+        }
+    }
+
+    /// The first format, without counting as a read.
+    #[cfg(test)]
+    pub(crate) fn peek(&self) -> Option<Content> {
+        match self {
+            Self::Memory(memory) => memory.lock().unwrap().formats.first().cloned(),
+            Self::Native(_) => None,
+        }
+    }
+
+    /// Runs `then` once the app that has the clipboard open lets go.
+    #[cfg(test)]
+    pub(crate) fn when_free(&self, then: impl FnOnce() + Send + 'static) {
+        if let Self::Memory(memory) = self {
+            memory.lock().unwrap().when_free = Some(Box::new(then));
         }
     }
 
@@ -123,34 +153,34 @@ impl Clipboard {
         }
     }
 
-    /// `read_with_sequence` without the counter.
+    /// `read_with_counters` without the counters.
     #[cfg(test)]
     pub(crate) async fn read(
         &self,
         rich: bool,
         text_limit: usize,
     ) -> Result<Option<Content>, String> {
-        self.read_with_sequence(rich, text_limit)
+        self.read_with_counters(rich, text_limit)
             .await
             .map(|(content, _)| content)
     }
 
-    /// Reads the one format TrapLink will send, plus the change counter that
-    /// belongs to it. `rich` peers accept files and images, and `text_limit`
-    /// is the longest text they accept. The counter is `None` when the
-    /// platform has none or the clipboard changed while it was read.
-    pub(crate) async fn read_with_sequence(
+    /// Reads the one format TrapLink will send, plus the change counter from
+    /// before and after. `rich` peers accept files and images, and
+    /// `text_limit` is the longest text they accept. The counter moves when
+    /// an app copies in between, but also when the app that copied renders the
+    /// format only now, as Office does.
+    pub(crate) async fn read_with_counters(
         &self,
         rich: bool,
         text_limit: usize,
-    ) -> Result<(Option<Content>, Option<u64>), String> {
+    ) -> Result<(Option<Content>, Option<(u64, u64)>), String> {
         match self {
             Self::Native(handle) => {
                 access_native(handle.clone(), READ_RETRIES_MS, move |clipboard| {
                     let before = native_sequence();
                     let content = read_native(clipboard, rich, text_limit)?;
-                    let sequence = before.filter(|_| native_sequence() == before);
-                    Ok((content, sequence))
+                    Ok((content, before.zip(native_sequence())))
                 })
                 .await
             }
@@ -159,9 +189,12 @@ impl Clipboard {
                 let mut memory = memory.lock().map_err(|_| "Clipboard unavailable.")?;
                 memory.reads += 1;
                 memory.pass()?;
+                let before = memory.changes;
+                memory.changes += u64::from(std::mem::take(&mut memory.on_demand));
+                let counters = Some((before, memory.changes));
                 let formats = &memory.formats;
                 if let Some(files) = formats.iter().find(|c| matches!(c, Content::Files(_))) {
-                    return Ok((Some(files.clone()), Some(memory.changes)));
+                    return Ok((Some(files.clone()), counters));
                 }
                 let text = formats.iter().find_map(|c| match c {
                     Content::Text(text) if !text.is_empty() => Some(text.clone()),
@@ -173,7 +206,7 @@ impl Clipboard {
                         .find(|c| matches!(c, Content::Image { .. }))
                         .cloned())
                 })
-                .map(|content| (content, Some(memory.changes)))
+                .map(|content| (content, counters))
                 .map_err(|_| "Clipboard unavailable.".into())
             }
         }
@@ -181,16 +214,17 @@ impl Clipboard {
 
     #[cfg(test)]
     pub(crate) async fn write(&self, content: Content) -> Result<(), String> {
-        self.write_unless(content, |_| false).await.map(|_| ())
+        self.write_unless(content, |_| Ok(false)).await.map(|_| ())
     }
 
     /// Replaces the clipboard unless `newer` says that it took a newer copy.
     /// `newer` gets the change counter just before every attempt: an app that
-    /// holds the clipboard open is often putting that newer copy there.
+    /// holds the clipboard open is often putting that newer copy there. It can
+    /// also refuse, as the permission may be gone by the time the app lets go.
     pub(crate) async fn write_unless(
         &self,
         content: Content,
-        newer: impl Fn(Option<u64>) -> bool + Send + 'static,
+        newer: impl Fn(Option<u64>) -> Result<bool, String> + Send + 'static,
     ) -> Result<Written, String> {
         if matches!(&content, Content::Text(text) if text.is_empty()) {
             return Ok(Written::Done(self.sequence()));
@@ -202,8 +236,12 @@ impl Clipboard {
                 access_native(handle.clone(), WRITE_RETRIES_MS, move |clipboard| {
                     let now = native_sequence();
                     let cleared_here = emptied.is_some() && emptied == now;
-                    if !cleared_here && newer(now) && !native_is_empty() {
-                        return Ok(Written::KeptNewer);
+                    match newer(now) {
+                        Err(refusal) => return Ok(Err(refusal)),
+                        Ok(true) if !cleared_here && !native_is_empty() => {
+                            return Ok(Ok(Written::KeptNewer));
+                        }
+                        Ok(_) => {}
                     }
                     match &content {
                         Content::Text(text) => clipboard.set_text(text.as_str()),
@@ -225,19 +263,20 @@ impl Clipboard {
                             bytes: rgba.as_slice().into(),
                         }),
                     }?;
-                    Ok(Written::Done(native_sequence()))
+                    Ok(Ok(Written::Done(native_sequence())))
                 })
-                .await
+                .await?
             }
             #[cfg(test)]
             Self::Memory(memory) => {
                 let mut memory = memory.lock().map_err(|_| "Clipboard unavailable.")?;
                 memory.pass()?;
-                if newer(Some(memory.changes)) && !memory.formats.is_empty() {
+                if newer(Some(memory.changes))? && !memory.formats.is_empty() {
                     return Ok(Written::KeptNewer);
                 }
                 memory.formats = vec![content];
                 memory.changes += 1;
+                memory.on_demand = false;
                 Ok(Written::Done(Some(memory.changes)))
             }
         }
@@ -250,6 +289,9 @@ impl Memory {
         if self.occupied > 0 {
             self.occupied -= 1;
             return Err(OCCUPIED.into());
+        }
+        if let Some(then) = self.when_free.take() {
+            then();
         }
         Ok(())
     }
@@ -631,9 +673,9 @@ mod tests {
         clipboard.write(Content::Text("a".into())).await.unwrap();
         clipboard.offer(vec![picture()]);
         assert_eq!(clipboard.sequence(), Some(2));
-        let (content, sequence) = clipboard.read_with_sequence(true, 8).await.unwrap();
+        let (content, sequence) = clipboard.read_with_counters(true, 8).await.unwrap();
         assert!(matches!(content, Some(Content::Image { .. })));
-        assert_eq!(sequence, Some(2));
+        assert_eq!(sequence, Some((2, 2)));
         assert_eq!(clipboard.reads(), 1);
         // Writing nothing leaves the clipboard and its counter alone.
         clipboard.write(Content::Text(String::new())).await.unwrap();
@@ -655,18 +697,21 @@ mod tests {
         let after = clipboard.sequence().unwrap();
         assert!(after > before, "{before} -> {after}");
         let (content, sequence) = clipboard
-            .read_with_sequence(false, usize::MAX)
+            .read_with_counters(false, usize::MAX)
             .await
             .unwrap();
         assert!(matches!(content, Some(Content::Text(read)) if read == text));
-        assert_eq!(sequence, Some(after));
+        assert_eq!(sequence, Some((after, after)));
 
         // Files replace the text instead of joining it.
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("copied.txt");
         std::fs::write(&file, "copied").unwrap();
         let written = clipboard
-            .write_unless(Content::Files(vec![file]), move |now| now != Some(after))
+            .write_unless(
+                Content::Files(vec![file]),
+                move |now| Ok(now != Some(after)),
+            )
             .await
             .unwrap();
         assert_eq!(written, Written::Done(clipboard.sequence()));
@@ -680,7 +725,7 @@ mod tests {
         ));
         // A copy that is already here stays.
         let kept = clipboard
-            .write_unless(Content::Text("older".into()), |_| true)
+            .write_unless(Content::Text("older".into()), |_| Ok(true))
             .await
             .unwrap();
         assert_eq!(kept, Written::KeptNewer);
