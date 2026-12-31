@@ -99,7 +99,7 @@ pub(crate) enum Departure {
     /// The peer's pointer went back home over the edge.
     Return,
     /// Someone chose Return control. That also follows a visit that never
-    /// really started, so only what was copied here during the visit goes.
+    /// really started, so only what the pointer copied here goes.
     Released,
 }
 
@@ -255,11 +255,17 @@ impl State {
             // Newer than the copy here only if that computer had this one.
             self.shared.get(peer) != Some(&here)
         } else {
-            // The pointer brings it. If it did so before, what is here now
-            // came later.
-            self.seen
-                .get(&share.copy.during.by)
-                .is_some_and(|last| *last >= share.copy.moment())
+            // The pointer brings it. If it did so before, or if it was already
+            // here when this one was copied, what is here now came later. Once
+            // that pointer is gone, this computer's own may bring one from there.
+            let guest = self.guest.as_ref().filter(|guest| guest.peer == peer);
+            let brought_by =
+                |guest: &Guest| guest.left.is_none() || share.copy.during.by != self.run;
+            guest.is_some_and(|guest| guest.stay == here.during && brought_by(guest))
+                || self
+                    .seen
+                    .get(&share.copy.during.by)
+                    .is_some_and(|last| *last >= share.copy.moment())
         };
         if keep {
             Verdict::Keep

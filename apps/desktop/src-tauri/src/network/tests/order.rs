@@ -627,6 +627,45 @@ async fn a_switch_that_was_called_off_does_not_drop_the_copy_before_it() {
     assert!(within(Duration::from_secs(3), || clip(a) == "y").await);
 }
 
+/// C has a copy that was made with the mouse of A. The mouse of C brings it to
+/// B, but another app on C delays it until Y is copied on B.
+#[tokio::test]
+async fn a_delayed_copy_does_not_replace_one_made_during_the_visit() {
+    let lan = Lan::new(3).await;
+    let (a, b, c) = (&lan.cores[0], &lan.cores[1], &lan.cores[2]);
+    copy(a, "x").await;
+    let visit = lan.go(0, 2);
+    assert!(within(Duration::from_secs(3), || clip(c) == "x").await);
+    lan.back(0, 2, visit).await;
+    c.clipboard_follow.long_after_the_guest();
+    c.clipboard.occupy(usize::MAX);
+    lan.go(2, 1);
+    copy(b, "y").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    c.clipboard.occupy(0);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(clip(b), "y");
+}
+
+/// Y was copied on A with the mouse of B. Later the mouse of A brings Z home
+/// from B.
+#[tokio::test]
+async fn a_copy_brought_home_replaces_what_a_guest_copied_before() {
+    let lan = Lan::new(2).await;
+    let (a, b) = (&lan.cores[0], &lan.cores[1]);
+    copy(b, "x").await;
+    let visit = lan.go(1, 0);
+    assert!(within(Duration::from_secs(3), || clip(a) == "x").await);
+    copy(a, "y").await;
+    lan.back(1, 0, visit).await;
+    assert!(within(Duration::from_secs(3), || clip(b) == "y").await);
+    a.clipboard_follow.long_after_the_guest();
+    let visit = lan.go(0, 1);
+    copy(b, "z").await;
+    lan.back(0, 1, visit).await;
+    assert!(within(Duration::from_secs(3), || clip(a) == "z").await);
+}
+
 /// Both computers have a mouse. The connection dropped while the pointer of A
 /// was on B. Much later W is copied on B, and B's own pointer takes it to A.
 #[tokio::test]
