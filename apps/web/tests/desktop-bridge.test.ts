@@ -27,6 +27,11 @@ describe('desktop messageFrom', () => {
     expect(missed('Another application is using the clipboard. Try again.')).toMatch(/^The last copy didn't reach Studio Mac\. Another app/);
   });
 
+  it('says what a waiting copy waits for', () => {
+    expect(messageFrom('Another copy is still on its way to this computer.')).toMatch(/^Another copy is still on its way between these computers/);
+    expect(messageFrom('The clipboard is changing.')).toMatch(/^An app is still changing the clipboard/);
+  });
+
   it('blames the old TrapLink on the other computer for the small text limit', () => {
     expect(messageFrom('Clipboard text exceeds 24 KiB.')).toMatch(/24 KiB limit of the TrapLink version on the other computer/);
     expect(messageFrom('Clipboard text exceeds 16 MiB.')).toMatch(/16 MiB limit/);
