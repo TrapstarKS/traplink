@@ -81,11 +81,11 @@ Flow lets the pointer cross a chosen outer screen edge to a paired computer. Ope
 - **Hook health (Windows).** The hook callbacks only update atomics and a small shared state; they never block on the network. Every 500 ms the hook thread compares real cursor movement with the events its hook saw. If the cursor moved during two consecutive checks while the hook saw nothing, Windows has silently removed it (this happens after a callback exceeds the OS timeout). Both hooks are then reinstalled, at most once every 5 s. If that happens while forwarding, control returns locally and the UI shows "Capture reinstalled" with the reason. A failed reinstall is reported as "Capture unavailable". "Repair connection" also reinstalls the hooks.
 - **Connection resilience.** Only applies to peers with Flow enabled, which are already paired, trusted and key-pinned. Reconnecting uses the same pinned Noise XX handshake as Connect, so authentication is never weakened and nothing is paired automatically.
   - When the session drops, control returns locally at once and the peer's edge is suspended.
-  - The app then redials the last-good address with exponential backoff: 500 ms base, doubling, capped at 15 s, with ±20 % jitter, for at most 10 attempts.
+  - The app then redials the last-good address with exponential backoff: 500 ms base, doubling, capped at 15 s, with ±20 % jitter, for 10 attempts, and once a minute after that. If the peer does not answer there, it looks for it on the local network; only a computer with the pinned key is accepted.
   - A resume from sleep (a wall-clock jump of more than 5 s) or a change in local IPv4 addresses restarts the attempts immediately.
-  - To avoid both sides dialling at once, the computer with the larger device ID waits an extra 1.5 s.
+  - To avoid both sides dialling at once, the computer with the larger device ID waits an extra 1.5 s. If the dials cross anyway, both computers keep the one from the lower device ID. A dial that completes later does not replace a connection that works.
   - When the peer intentionally disconnects (`goodbye`), this side does not reconnect.
-  - After the attempts run out, the UI shows "No connection".
+  - After the first 10 attempts, the UI shows "No connection".
   - "Repair connection" ends any control and drops the session. It reinstalls the hooks, resets the attempt counter and dials once immediately. Only a connection the native side actually re-established is reported as success.
   - Once the session is back, the edge is re-armed but requires the pointer to leave the edge first.
 - **Status in the interface.** The peer's Flow section shows the observed state:
@@ -116,7 +116,7 @@ Limitations:
 - macOS capture has been built and unit-tested in CI only; it has not been exercised with real devices. Pointer movement is in points on a Mac and in physical pixels on Windows, so speed differs between Retina and standard displays.
 - Silent hook removal is detected heuristically (the cursor moved but no events arrived). Removal while the mouse is idle is detected on the next movement. UAC and secure-desktop prompts remain outside the hooks' reach.
 - Probes, `goodbye`, 3 s half-open detection and latency need both computers on protocol revision 2. With an older peer, the 60 s timeout and 15 s ping still apply. TCP keepalive is the only faster backstop, and no latency is shown.
-- Reconnect retries only the last-good address (or the saved address). It does not discover a new IP after the peer moves to another network; reconnect manually or create a new invitation.
+- Reconnect finds a peer with a new address only on the same local network. After it moves to another network, create a new invitation.
 - Older TrapLink builds reject Flow wire messages.
 
 ## Remapping (per-application, Windows)

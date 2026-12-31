@@ -56,6 +56,9 @@ const STALE_RECEIVE_FILES: Duration = Duration::from_secs(24 * 60 * 60);
 // Bounds the memory used to recognize transfers a peer has already refused.
 const REFUSED_TRANSFERS: usize = 32;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(12);
+/// Connections in both directions that open this close together were dialled at
+/// the same time, before either computer knew of the other's.
+const CROSSED_DIALS: Duration = Duration::from_secs(3);
 const OTHER_IDENTITY: &str = "Another computer answered at this address. Make sure the computer you want is on with TrapLink open. If TrapLink was reinstalled there, forget it here and pair again.";
 const REJECTED: &str = "The other computer answered but no longer accepts this one. Create a new invitation there and pair again.";
 const DIRECT_ATTEMPT: Duration = Duration::from_secs(4);
@@ -163,6 +166,9 @@ pub struct Session {
     pub rtt_ms: Arc<AtomicU32>,
     pub farewell: Arc<AtomicBool>,
     pub protocol: u32,
+    /// Whether this computer opened the connection, and when it was ready.
+    dialled: bool,
+    opened: Instant,
     pub(crate) clipboard: Arc<ClipboardActivity>,
     /// Outgoing transfers the peer refused after accepting them, with its reason.
     refused: Arc<Mutex<VecDeque<(String, String)>>>,
@@ -176,6 +182,8 @@ impl Session {
             rtt_ms: Arc::new(AtomicU32::new(0)),
             farewell: Arc::new(AtomicBool::new(false)),
             protocol: crate::link::PROTOCOL,
+            dialled: false,
+            opened: Instant::now(),
             clipboard: Default::default(),
             refused: Default::default(),
         }
@@ -264,6 +272,10 @@ const TOO_MANY_REQUESTS: &str = "Too many requests pending.";
 const NO_CONTENT: &str = "Clipboard has no supported content.";
 const NOT_CONNECTED: &str = "Peer is not connected.";
 const DISCONNECTED: &str = "Peer disconnected.";
+const INVITE_OVER: &str = "Pairing invitation was cancelled or expired.";
+/// The receiver syncs a whole file to its drive before it answers. A slow USB
+/// stick takes minutes for a large one, and a lost connection ends the wait.
+const SAVING: Duration = Duration::from_secs(10 * 60);
 /// The reply to an automatic share that would replace something newer.
 const NEWER_COPY: &str = "The other computer has a newer copy.";
 /// Refuses a clipboard from `id` while this computer's automatic share to it
@@ -792,7 +804,7 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Vec<u8>, Str
     let len = reader
         .read_u32()
         .await
-        .map_err(|_| "Peer disconnected.".to_string())? as usize;
+        .map_err(|_| DISCONNECTED.to_string())? as usize;
     if len == 0 || len > MAX_FRAME {
         return Err("Invalid network frame length.".into());
     }
@@ -1036,10 +1048,16 @@ async fn exchange_hello(
 ) -> Result<(Peer, u32), String> {
     write_wire(stream, noise, &hello(core)).await?;
     // The peer closes the connection here when it does not know this
-    // computer's key, or no longer does.
-    let frame = read_frame(stream)
-        .await
-        .map_err(|error| if paired { error } else { REJECTED.into() })?;
+    // computer's key, or no longer does. When pairing, it has another
+    // invitation open than the one this computer used.
+    let frame =
+        read_frame(stream)
+            .await
+            .map_err(|error| match (paired, error == DISCONNECTED) {
+                (true, true) => INVITE_OVER.into(),
+                (true, false) => error,
+                (false, _) => REJECTED.into(),
+            })?;
     let Wire::Hello {
         id,
         name,
@@ -1302,20 +1320,33 @@ fn scan_targets(own: &[Ipv4Addr], stale: SocketAddr) -> Vec<SocketAddr> {
         .collect()
 }
 
+/// How many addresses are tried at a time. A Mac lets an app have 256 files and
+/// connections open, and the rest of the app needs some of them.
+const PROBES: usize = if cfg!(target_os = "macos") { 128 } else { 256 };
+
+/// "Too many open files" on macOS and Linux. It says nothing about the address.
+fn out_of_handles(error: &std::io::Error) -> bool {
+    cfg!(unix) && error.raw_os_error() == Some(24)
+}
+
 async fn discover(stale: SocketAddr) -> Vec<SocketAddr> {
     let targets = scan_targets(&local_ipv4(), stale);
-    let limit = Arc::new(Semaphore::new(256));
+    let limit = Arc::new(Semaphore::new(PROBES));
     let mut probes = tokio::task::JoinSet::new();
     for target in targets {
         let limit = limit.clone();
         probes.spawn(async move {
             let _permit = limit.acquire_owned().await.ok()?;
-            let stream = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(target))
-                .await
-                .ok()?
-                .ok()?;
-            drop(stream);
-            Some(target)
+            loop {
+                let attempt = TcpStream::connect(target);
+                match tokio::time::timeout(PROBE_TIMEOUT, attempt).await {
+                    Ok(Ok(_)) => return Some(target),
+                    Ok(Err(error)) if out_of_handles(&error) => {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    _ => return None,
+                }
+            }
         });
     }
     let mut found = Vec::new();
@@ -1348,7 +1379,29 @@ async fn connect_address(
         .await
         .map_err(|e| e.to_string())?;
     let (mut noise, remote) =
-        handshake(core, &mut stream, true, key, expected, pair_commit_started).await?;
+        handshake(core, &mut stream, true, key, expected, pair_commit_started)
+            .await
+            .map_err(|error| {
+                // It hangs up at once when it has no invitation open.
+                if key.is_some() && !*pair_commit_started && error == DISCONNECTED {
+                    INVITE_OVER.into()
+                } else {
+                    error
+                }
+            })?;
+    if key.is_none() {
+        // The other computer reconnected while this attempt was on its way.
+        // It has not replaced anything for this one yet, so keep what works.
+        let public_key = STANDARD.encode(&remote);
+        let known = core.data.lock().ok().and_then(|data| {
+            let mut peers = data.peers.iter();
+            let known = peers.find(|p| p.public_key == public_key)?;
+            Some(known.peer.clone())
+        });
+        if let Some(peer) = known.filter(|peer| is_connected(core, &peer.id)) {
+            return Ok(peer);
+        }
+    }
     let (peer, protocol) = exchange_hello(
         core,
         &mut stream,
@@ -1358,7 +1411,7 @@ async fn connect_address(
         key.is_some(),
     )
     .await?;
-    install_session(core.clone(), stream, noise, peer.clone(), protocol)?;
+    install_session(core.clone(), stream, noise, peer.clone(), protocol, true)?;
     Ok(peer)
 }
 
@@ -1373,6 +1426,7 @@ pub async fn connect_invitation(core: Arc<Core>, invitation: &str) -> Result<Pee
     }
     let deadline = tokio::time::Instant::now() + CONNECTION_TIMEOUT;
     let mut last_error = connection_timeout();
+    let mut answered = false;
     for (index, address) in invitation.candidates.iter().enumerate() {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -1396,10 +1450,16 @@ pub async fn connect_invitation(core: Arc<Core>, invitation: &str) -> Result<Pee
             ),
         )
         .await;
-        match result {
+        let error = match result {
             Ok(Ok(peer)) => return Ok(peer),
-            Ok(Err(error)) => last_error = error,
-            Err(_) => last_error = connection_timeout(),
+            Ok(Err(error)) => error,
+            Err(_) => connection_timeout(),
+        };
+        // An address that the network cannot reach, such as one of a VPN, says
+        // less than the computer that answered at another one.
+        if error == INVITE_OVER || !answered {
+            answered = error == INVITE_OVER;
+            last_error = error;
         }
         if pair_commit_started {
             return Err(last_error);
@@ -1455,7 +1515,7 @@ async fn accept(core: Arc<Core>, mut stream: TcpStream, address: SocketAddr) -> 
                 .as_ref()
                 .is_some_and(|i| i.key == key && i.expires > Instant::now())
             {
-                return Err("Pairing invitation was cancelled or expired.".into());
+                return Err(INVITE_OVER.into());
             }
             *guard = None;
         }
@@ -1468,7 +1528,7 @@ async fn accept(core: Arc<Core>, mut stream: TcpStream, address: SocketAddr) -> 
             key.is_some(),
         )
         .await?;
-        install_session(core.clone(), stream, noise, peer, protocol)
+        install_session(core.clone(), stream, noise, peer, protocol, false)
     }
     .await;
     if result.is_err() {
@@ -1535,6 +1595,7 @@ fn install_session(
     noise: snow::TransportState,
     peer: Peer,
     protocol: u32,
+    dialled: bool,
 ) -> Result<(), String> {
     let data = core.data.lock().map_err(|_| "Settings lock unavailable.")?;
     if !data
@@ -1549,14 +1610,24 @@ fn install_session(
     let generation = Uuid::new_v4();
     let session = Arc::new(Session {
         protocol,
+        dialled,
         ..Session::new(tx, cancel, generation)
     });
-    if let Some(old) = core
+    let mut sessions = core
         .sessions
         .lock()
-        .map_err(|_| "Network lock unavailable.")?
-        .insert(peer.id.clone(), session.clone())
-    {
+        .map_err(|_| "Network lock unavailable.")?;
+    // Both computers keep the same one of two crossed dials: that of the lower
+    // device ID. Each keeping its newest would close both.
+    let own_wins = data.device_id < peer.id;
+    if sessions.get(&peer.id).is_some_and(|old| {
+        old.dialled != dialled && old.dialled == own_wins && old.opened.elapsed() < CROSSED_DIALS
+    }) {
+        return Ok(());
+    }
+    let replaced = sessions.insert(peer.id.clone(), session.clone());
+    drop(sessions);
+    if let Some(old) = replaced {
         crate::input::stop_peer(&core, &peer.id);
         let _ = old.cancel.send(true);
     }
@@ -2267,6 +2338,11 @@ async fn run_session(
     // also encode a large bitmap, and another app may hold the clipboard.
     // These run here so the loop keeps serving input and probes.
     let mut commits = tokio::task::JoinSet::new();
+    // Opening one does too: the receive folder may be on a drive that has to
+    // wake up. Holds each transfer's ID and whether it is for the clipboard.
+    type Started = (String, HashMap<String, IncomingFile>, Option<Wire>);
+    let mut starts = tokio::task::JoinSet::<Started>::new();
+    let mut starting: HashMap<String, bool> = HashMap::new();
     let mut clipboard_commits = 0usize;
     // Text writes count as clipboard work but not as file transfers.
     let mut text_commits = 0usize;
@@ -2290,7 +2366,9 @@ async fn run_session(
         }
         pending.retain(|_, result| !result.is_closed());
         clipboard.incoming.store(
-            clipboard_commits > 0 || files.values().any(|file| file.clipboard.is_some()),
+            clipboard_commits > 0
+                || starting.values().any(|is_clipboard| *is_clipboard)
+                || files.values().any(|file| file.clipboard.is_some()),
             Ordering::SeqCst,
         );
         tokio::select! {
@@ -2316,6 +2394,18 @@ async fn run_session(
                         if write_wire(&mut writer, &mut noise, &ack).await.is_err() { break; }
                     }
                     _ => break,
+                }
+            }
+            Some(started) = starts.join_next(), if !starts.is_empty() => {
+                let Ok((request, staged, reply)) = started else { break; };
+                if starting.remove(&request).is_some() {
+                    files.extend(staged);
+                    if let Some(reply) = reply {
+                        if write_wire(&mut writer, &mut noise, &reply).await.is_err() { break; }
+                    }
+                } else if !staged.is_empty() {
+                    // The sender gave up while the file was being created.
+                    core.transfer_status(&request, "failed");
                 }
             }
             next = frames.recv() => {
@@ -2365,10 +2455,25 @@ async fn run_session(
                             }
                         }
                     }
-                    Wire::FileStart { request, .. } if files.len() + commits.len() - text_commits >= 2 => {
+                    Wire::FileStart { request, .. }
+                        if files.len() + starts.len() + commits.len() - text_commits >= 2
+                            || files.contains_key(&request)
+                            || starting.contains_key(&request) =>
+                    {
                         let reply = Wire::Ack { request, error: Some(TOO_MANY_TRANSFERS.into()) };
                         if write_wire(&mut writer, &mut noise, &reply).await.is_err() { break; }
                     }
+                    Wire::FileStart { clipboard, share, request, name, bytes } => {
+                        starting.insert(request.clone(), clipboard.is_some());
+                        let (core, peer) = (core.clone(), peer.clone());
+                        starts.spawn(async move {
+                            let mut staged = HashMap::new();
+                            let start = Wire::FileStart { clipboard, share, request: request.clone(), name, bytes };
+                            let reply = incoming(&core, &peer, start, &mut staged).await;
+                            (request, staged, reply)
+                        });
+                    }
+                    Wire::FileAbort { request } if starting.remove(&request).is_some() => {}
                     Wire::Clipboard { request, text, share } => {
                         // Another app may hold the clipboard for a while. Keep
                         // injecting input while the text is written. Trade-off: a
@@ -2435,6 +2540,13 @@ async fn run_session(
         .await;
     }
     reader_task.abort();
+    // A file that is ready but was not taken over yet is listed as well.
+    starts.abort_all();
+    while let Some(started) = starts.join_next().await {
+        if let Ok((_, staged, _)) = started {
+            files.extend(staged);
+        }
+    }
     release_transfers(&core, files, commits);
     clipboard.incoming.store(false, Ordering::SeqCst);
     for (_, result) in pending {
@@ -3251,11 +3363,12 @@ async fn send_stream(
         if total != bytes {
             return Err("File changed while sending.".into());
         }
-        request(
+        request_within(
             &session,
             Wire::FileEnd {
                 request: transfer.id.clone(),
             },
+            SAVING,
         )
         .await
     }
@@ -3278,6 +3391,7 @@ mod tests {
     use super::*;
 
     mod follow;
+    mod links;
 
     #[test]
     fn rediscovery_scans_current_subnets_without_self_or_stale_address() {
@@ -3309,6 +3423,16 @@ mod tests {
             "{INVITATION_PREFIX}{}",
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(value).unwrap())
         )
+    }
+
+    async fn settle(check: impl Fn() -> bool) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !check() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the expected state never came");
     }
 
     fn local_invite(core: &Arc<Core>, port: u16) -> PairingInvite {
@@ -4432,6 +4556,7 @@ mod tests {
             local,
             peer.clone(),
             protocol,
+            false,
         )
         .unwrap();
         TestPeer {

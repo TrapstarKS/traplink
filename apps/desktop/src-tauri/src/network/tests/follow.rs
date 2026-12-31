@@ -102,15 +102,6 @@ async fn quiet(remote: &mut TestPeer) {
     tokio::time::sleep(A_LOOK).await;
     remote.sync().await;
 }
-async fn settle(check: impl Fn() -> bool) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !check() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the expected state never came");
-}
 
 #[tokio::test]
 async fn a_copy_that_appears_after_the_switch_still_arrives() {

@@ -48,6 +48,9 @@ zeroize = "1"
 socket2 = "0.6"
 png = "0.18"
 
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
 [target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
 enigo = "0.6"
 
