@@ -56,6 +56,8 @@ const STALE_RECEIVE_FILES: Duration = Duration::from_secs(24 * 60 * 60);
 // Bounds the memory used to recognize transfers a peer has already refused.
 const REFUSED_TRANSFERS: usize = 32;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(12);
+const OTHER_IDENTITY: &str = "Another computer answered at this address. Make sure the computer you want is on with TrapLink open. If TrapLink was reinstalled there, forget it here and pair again.";
+const REJECTED: &str = "The other computer answered but no longer accepts this one. Create a new invitation there and pair again.";
 const DIRECT_ATTEMPT: Duration = Duration::from_secs(4);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(700);
 const MAX_SCAN_SUBNETS: usize = 4;
@@ -998,10 +1000,7 @@ fn validate_remote_identity(
         .ok_or("Peer did not provide an identity.")?;
     if let Some(expected) = expected {
         if expected != remote {
-            return Err(
-                "Peer identity changed. Forget the device and pair again after verifying it."
-                    .into(),
-            );
+            return Err(OTHER_IDENTITY.into());
         }
     }
     if core
@@ -1036,7 +1035,11 @@ async fn exchange_hello(
     paired: bool,
 ) -> Result<(Peer, u32), String> {
     write_wire(stream, noise, &hello(core)).await?;
-    let frame = read_frame(stream).await?;
+    // The peer closes the connection here when it does not know this
+    // computer's key, or no longer does.
+    let frame = read_frame(stream)
+        .await
+        .map_err(|error| if paired { error } else { REJECTED.into() })?;
     let Wire::Hello {
         id,
         name,
@@ -1188,7 +1191,7 @@ async fn reconnect_trusted(
 ) -> Result<Peer, String> {
     let deadline = tokio::time::Instant::now() + CONNECTION_TIMEOUT;
     let mut pair_commit_started = false;
-    let mut last_error = match tokio::time::timeout(
+    let direct_error = match tokio::time::timeout(
         DIRECT_ATTEMPT,
         connect_address(
             core,
@@ -1205,17 +1208,32 @@ async fn reconnect_trusted(
         Err(_) => connection_timeout(),
     };
     if address.ip().is_loopback() {
-        return Err(last_error);
+        return Err(direct_error);
     }
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     let candidates = tokio::time::timeout(remaining, discover(address))
         .await
         .unwrap_or_default();
-    if candidates.is_empty() {
-        return Err(format!(
+    // Whoever answered at the saved address says more than an empty network.
+    let not_found = if [OTHER_IDENTITY, REJECTED].contains(&direct_error.as_str()) {
+        direct_error
+    } else {
+        format!(
             "Couldn't find the other computer at {address} or anywhere on this network. Make sure it has TrapLink open and is on the same network as this computer."
-        ));
-    }
+        )
+    };
+    try_candidates(core, candidates, expected, deadline, not_found).await
+}
+
+/// Connects to the first candidate that has the `expected` key.
+async fn try_candidates(
+    core: &Arc<Core>,
+    candidates: Vec<SocketAddr>,
+    expected: &[u8],
+    deadline: tokio::time::Instant,
+    not_found: String,
+) -> Result<Peer, String> {
+    let mut last_error = not_found;
     for candidate in candidates {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
@@ -1235,8 +1253,10 @@ async fn reconnect_trusted(
         .await
         {
             Ok(Ok(peer)) => return Ok(peer),
-            Ok(Err(error)) => last_error = error,
-            Err(_) => last_error = connection_timeout(),
+            // Its key matched, so this is the computer, under a new address.
+            Ok(Err(error)) if error == REJECTED => last_error = error,
+            // Any other computer with TrapLink says nothing about this one.
+            _ => {}
         }
     }
     Err(last_error)
@@ -2934,7 +2954,6 @@ pub async fn send_input(
     id: &str,
     event: Option<InputEvent>,
 ) -> Result<(), String> {
-    crate::input::enabled(&core, id)?;
     {
         let state = core.input.lock().map_err(|_| "Input lock unavailable.")?;
         if state.sending_to.as_deref() != Some(id)
@@ -2944,6 +2963,9 @@ pub async fn send_input(
             return Err("Start focused control first.".into());
         }
     }
+    // After the session check: an emergency stop ends the session and turns
+    // sharing off, and that is no missing permission.
+    crate::input::enabled(&core, id)?;
     if let Some(event) = &event {
         crate::input::validate(event)?;
     }
@@ -3464,6 +3486,86 @@ mod tests {
         assert!(is_current_session(&core, &peer.id, current));
         disconnect(&core, &peer.id).unwrap();
         assert!(!is_current_session(&core, &peer.id, current));
+    }
+
+    /// Listens like the app does, on every address and a free port.
+    async fn listening_core(directory: &Path) -> (Arc<Core>, u16, tokio::task::JoinHandle<()>) {
+        let port = std::net::TcpListener::bind("0.0.0.0:0")
+            .and_then(|socket| socket.local_addr())
+            .unwrap()
+            .port();
+        let core = Core::for_test(directory.to_path_buf(), port);
+        let task = tokio::spawn(listen(core.clone()));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !core.listening.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the listener never started");
+        (core, port, task)
+    }
+
+    #[tokio::test]
+    async fn an_emergency_stop_here_is_not_reported_as_a_missing_permission_there() {
+        let (_directory, core, peer) = receiving_fixture();
+        {
+            let mut data = core.data.lock().unwrap();
+            data.settings.input_enabled = true;
+            data.peers[0].peer.permissions.input = true;
+        }
+        core.input.lock().unwrap().sending_to = Some(peer.id.clone());
+        crate::emergency_stop_core(&core);
+        // The control pane's next keepalive or key release.
+        let error = send_input(core, &peer.id, None).await.unwrap_err();
+        assert_eq!(error, "Start focused control first.");
+    }
+
+    #[tokio::test]
+    async fn reconnecting_to_a_computer_that_forgot_this_one_says_to_pair_again() {
+        let other_dir = tempfile::tempdir().unwrap();
+        let (other, port, task) = listening_core(other_dir.path()).await;
+        let here_dir = tempfile::tempdir().unwrap();
+        let here = Core::for_test(here_dir.path().to_path_buf(), 48372);
+        let invite = local_invite(&other, port);
+        let paired = connect_invitation(here.clone(), &invite.invitation)
+            .await
+            .unwrap();
+        // The person chooses Forget computer on the other computer.
+        let here_id = here.data.lock().unwrap().device_id.clone();
+        crate::remove_peer(&other, &here_id).unwrap();
+        disconnect(&here, &paired.id).unwrap();
+        // The other computer is on, reachable and has TrapLink open.
+        let error = connect(here, format!("127.0.0.1:{port}"), None, Some(paired.id))
+            .await
+            .err();
+        task.abort();
+        assert_eq!(error.as_deref(), Some(REJECTED));
+    }
+
+    #[tokio::test]
+    async fn another_computer_at_the_saved_address_is_not_a_changed_identity() {
+        let third_dir = tempfile::tempdir().unwrap();
+        let (_third, port, task) = listening_core(third_dir.path()).await;
+        // The paired computer is off, and a third one has its address now.
+        let (_directory, core, off) = receiving_fixture();
+        core.data.lock().unwrap().peers[0].public_key = STANDARD.encode([42u8; 32]);
+        let address = format!("127.0.0.1:{port}");
+        let error = connect(core.clone(), address.clone(), None, Some(off.id))
+            .await
+            .err();
+        assert_eq!(error.as_deref(), Some(OTHER_IDENTITY));
+        // Nor does it matter when the search of the network runs into it.
+        let found = try_candidates(
+            &core,
+            vec![address.parse().unwrap()],
+            &[42u8; 32],
+            tokio::time::Instant::now() + CONNECTION_TIMEOUT,
+            "not found".into(),
+        )
+        .await;
+        task.abort();
+        assert_eq!(found.err().as_deref(), Some("not found"));
     }
 
     #[tokio::test]
