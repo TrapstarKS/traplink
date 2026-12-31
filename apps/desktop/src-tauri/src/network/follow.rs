@@ -300,7 +300,7 @@ pub(super) async fn follow(
             tokio::time::sleep(if closely { WATCH_CLOSELY } else { WATCH }).await;
             continue;
         }
-        let offer = offer.get_or_insert_with(|| Offer {
+        let offer = offer.get_or_insert(Offer {
             sequence,
             trouble: None,
             failures: 0,

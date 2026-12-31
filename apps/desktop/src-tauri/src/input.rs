@@ -802,8 +802,9 @@ pub fn receive(
                     .as_ref()
                     .ok_or("Display layout is unavailable.")?
                     .0;
+                let dragging = !receiver.buttons.is_empty();
                 let (target, crossed) = match receiver.flow.as_mut() {
-                    Some(flow) => flow.watch.step_layout(position, dx, dy, layout),
+                    Some(flow) => flow.watch.step_layout(position, dx, dy, layout, dragging),
                     None => (
                         layout
                             .clamp((position.0.saturating_add(dx), position.1.saturating_add(dy))),
@@ -1140,12 +1141,13 @@ mod tests {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[test]
     fn every_physical_key_resolves() {
-        for code in crate::keymap::codes() {
-            if cfg!(target_os = "macos") && code == "ContextMenu" {
-                assert!(physical_key(code).is_none());
-                continue;
-            }
-            assert!(key(code).is_some(), "{code}");
+        let missing: Vec<&str> = crate::keymap::codes()
+            .filter(|code| key(code).is_none())
+            .collect();
+        if cfg!(target_os = "macos") {
+            assert_eq!(missing, ["ContextMenu", "PrintScreen"]);
+        } else {
+            assert!(missing.is_empty(), "{missing:?}");
         }
         assert!(key("LaunchMail").is_none());
     }

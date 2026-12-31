@@ -156,7 +156,8 @@ pub fn begin_forwarding(session: uuid::Uuid, peer: &str, at: Instant) -> Result<
     }
     ctx.logic.start_forwarding(anchor);
     ctx.logic.session = Some(session);
-    ctx.logic.adopt_local_keys(modifiers_down());
+    let down: Vec<u32> = modifiers_down().collect();
+    ctx.logic.use_system_modifiers(&down);
     ctx.anchor = anchor;
     ctx.residual = (0.0, 0.0);
     heartbeat();
@@ -181,6 +182,8 @@ pub fn place_cursor(peer: &str, edge: FlowEdge, entry: f64) {
         }
     }
 }
+/// Every key event on a Mac carries the modifiers the keyboard has down.
+pub fn bring_shortcut_keys_home() {}
 pub fn reinstall() {
     REPAIR.store(true, Ordering::SeqCst);
     wake();
@@ -253,11 +256,13 @@ fn handle(build: impl FnOnce(&mut HookCtx, bool) -> Result<RawEvent, bool>) -> b
         }
         Some(Captured::Event(event)) => {
             if let Some(session) = logic.session {
-                let _ = tx.send(Captured::Forwarded {
-                    session,
-                    event,
-                    caps_lock: None,
-                });
+                for event in logic.take_chord().into_iter().chain([event]) {
+                    let _ = tx.send(Captured::Forwarded {
+                        session,
+                        event,
+                        caps_lock: None,
+                    });
+                }
             }
         }
         Some(other) => {

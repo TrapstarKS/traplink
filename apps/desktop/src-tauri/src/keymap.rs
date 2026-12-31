@@ -120,6 +120,7 @@ physical_keys![
     ("ArrowDown", EXT | 0x50, 0x7D),
     ("ArrowUp", EXT | 0x48, 0x7E),
     ("ContextMenu", EXT | 0x5D, NONE),
+    ("PrintScreen", EXT | 0x37, NONE),
 ];
 
 const fn index<const N: usize>(mac: bool) -> [u8; N] {

@@ -359,7 +359,7 @@ export function FlowControl({ peer, peers, available, clipboardSupported, clipbo
     </FieldGroup>
     <Disclosure label="More Flow settings" icon={SlidersHorizontal}>
       <FieldGroup>
-        <Field orientation="horizontal" data-disabled={controlsDisabled}><FieldContent><FieldLabel htmlFor={`flow-button-${peer.id}`}>Don't switch while dragging</FieldLabel><FieldDescription>Stay on this computer while a mouse button is held.</FieldDescription></FieldContent><Switch id={`flow-button-${peer.id}`} checked={draft.blockWhileButton} disabled={controlsDisabled} onCheckedChange={value => void change({ blockWhileButton: value })} /></Field>
+        <Field orientation="horizontal" data-disabled={controlsDisabled}><FieldContent><FieldLabel htmlFor={`flow-button-${peer.id}`}>Don't switch while dragging</FieldLabel><FieldDescription>Stay on this computer while a mouse button is held. A drag on the other computer always stays there.</FieldDescription></FieldContent><Switch id={`flow-button-${peer.id}`} checked={draft.blockWhileButton} disabled={controlsDisabled} onCheckedChange={value => void change({ blockWhileButton: value })} /></Field>
       </FieldGroup>
       {isMac ? <p className="input-control-note">On Mac, ⌘ Command reaches the other computer as Ctrl, and Control as the Windows key.</p> : null}
       <p className="input-control-note">{active ? "Changes apply immediately. Flow keeps running when this window closes." : "Your choices apply when you turn Flow on."} {startOnLogin ? "TrapLink starts with this computer." : "Enable “Start with computer” in Preferences to resume after signing in."}</p>

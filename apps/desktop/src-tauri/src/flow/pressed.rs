@@ -4,7 +4,7 @@ pub const CAPS_LOCK: u32 = 0x3A;
 /// Whether the auto-repeat of a key held on the other computer is sent
 /// there. Injected keys do not repeat by themselves. Modifiers and Caps Lock
 /// gain nothing from a repeat, so theirs are still dropped.
-fn forwards_repeat(id: u32) -> bool {
+pub fn forwards_repeat(id: u32) -> bool {
     id != CAPS_LOCK && !MODIFIER_IDS.contains(&id)
 }
 
@@ -22,7 +22,6 @@ pub trait Slots: Copy + Default {
     fn take(&mut self, id: u32) -> bool;
     fn any(&self) -> bool;
     fn union(&mut self, other: &Self);
-    fn remove(&mut self, other: &Self);
 }
 
 const KEY_WORDS: usize = 24;
@@ -94,11 +93,6 @@ impl Slots for KeySet {
             *word |= extra;
         }
     }
-    fn remove(&mut self, other: &Self) {
-        for (word, gone) in self.0.iter_mut().zip(other.0) {
-            *word &= !gone;
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -132,9 +126,6 @@ impl Slots for ButtonSet {
     fn union(&mut self, other: &Self) {
         self.0 |= other.0;
     }
-    fn remove(&mut self, other: &Self) {
-        self.0 &= !other.0;
-    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -143,6 +134,8 @@ pub struct Tracker<S: Slots> {
     local: S,
     remote: S,
     released: S,
+    /// Keys in `local` that are down on the remote as well. See `mirror`.
+    mirrored: S,
 }
 impl<S: Slots> Tracker<S> {
     pub fn held(&self, id: u32) -> bool {
@@ -230,20 +223,32 @@ impl<S: Slots> Tracker<S> {
             self.local.take(id);
         }
     }
-    /// Forgets every local press, as `forget_local` does for one id.
-    pub fn forget_all_local(&mut self) {
-        let mut stale = self.local;
-        stale.remove(&self.remote);
-        stale.remove(&self.released);
-        self.held.remove(&stale);
-        self.local.remove(&stale);
+    /// Forgets every press on either side. Their releases will never come.
+    pub fn forget_all(&mut self) {
+        *self = Self::default();
+    }
+    /// Whether the remote still has to hear about `id`, which was pressed
+    /// here before the visit and is held down. The release keeps going to
+    /// the local system, and `unmirror` tells when the remote needs it too.
+    pub fn mirror(&mut self, id: u32) -> bool {
+        self.held.has(id) && self.local.has(id) && self.mirrored.put(id)
+    }
+    pub fn unmirror(&mut self, id: u32) -> bool {
+        self.mirrored.take(id)
+    }
+    /// Hands a key that is still held after the visit over to the local
+    /// system, which gets its press now and its release later.
+    pub fn take_home(&mut self, id: u32) -> bool {
+        self.held.has(id) && self.released.take(id) && self.local.put(id)
     }
     pub fn begin(&mut self) {
         self.finish();
     }
+    /// Everything the remote has to release.
     pub fn finish(&mut self) -> S {
-        let remote = std::mem::take(&mut self.remote);
+        let mut remote = std::mem::take(&mut self.remote);
         self.released.union(&remote);
+        remote.union(&std::mem::take(&mut self.mirrored));
         remote
     }
 }
@@ -448,11 +453,52 @@ mod tests {
         assert!(keys.held(A) && keys.forwarded_down(A), "the remote owns A");
         assert_eq!(keys.route(ALT, true, true), Route::Forward, "not a repeat");
         keys.finish();
+        assert!(keys.awaiting_release(A));
         keys.route(0x11D, true, false);
-        keys.forget_all_local();
-        assert!(!keys.held(0x11D) && !keys.local_down(0x11D));
-        assert!(keys.held(A) && keys.awaiting_release(A));
-        assert_eq!(keys.route(A, false, false), Route::Drop);
+        keys.forget_all();
+        for id in [A, 0x11D] {
+            assert!(!keys.held(id) && !keys.local_down(id) && !keys.awaiting_release(id));
+        }
+        assert_eq!(keys.route(A, true, false), Route::Local, "pressed again");
+    }
+
+    #[test]
+    fn a_mirrored_key_is_released_on_both_sides() {
+        let mut keys = KeyTracker::default();
+        assert!(!keys.mirror(ALT), "not held");
+        keys.route(ALT, true, false);
+        keys.begin();
+        assert!(keys.mirror(ALT) && !keys.mirror(ALT), "told once");
+        assert_eq!(keys.route(ALT, true, true), Route::Drop, "repeat");
+        assert_eq!(keys.route(ALT, false, true), Route::Local);
+        assert!(keys.unmirror(ALT) && !keys.unmirror(ALT));
+        // Adopted from the key state only: nobody may be holding it.
+        keys.adopt_local(A);
+        assert!(!keys.mirror(A));
+        keys.route(ALT, false, true);
+        keys.finish();
+        keys.route(ALT, true, false);
+        keys.begin();
+        keys.mirror(ALT);
+        assert_eq!(keys.finish().iter().collect::<Vec<_>>(), vec![ALT]);
+        assert!(!keys.awaiting_release(ALT));
+        assert_eq!(keys.route(ALT, false, false), Route::Local);
+    }
+
+    #[test]
+    fn a_key_held_through_the_return_goes_home_with_its_release() {
+        let mut keys = KeyTracker::default();
+        keys.begin();
+        keys.route(ALT, true, true);
+        assert!(!keys.take_home(ALT), "still on the remote");
+        keys.finish();
+        assert!(keys.take_home(ALT) && !keys.take_home(ALT));
+        assert_eq!(keys.route(ALT, false, false), Route::Local);
+        keys.begin();
+        keys.route(A, true, true);
+        keys.route(A, false, true);
+        keys.finish();
+        assert!(!keys.take_home(A), "already up");
     }
 
     #[test]
