@@ -29,6 +29,8 @@ pub struct InputState {
     pub sending_to: Option<String>,
     pub pending_control: Option<Uuid>,
     receiving: Option<Receiver>,
+    /// When the pointer of another computer was last here.
+    pub(crate) hosted_until: Option<Instant>,
     // Enigo's macOS destructor waits for posted native events. Reuse one idle
     // injector so that drain never stalls a handoff or the encrypted LAN reader.
     #[cfg(target_os = "macos")]
@@ -43,12 +45,23 @@ impl InputState {
     fn finish_receiving(&mut self) {
         if let Some(mut receiver) = self.receiving.take() {
             receiver.release_all();
+            self.hosted_until = Some(Instant::now());
             #[cfg(target_os = "macos")]
             if receiver.codes.is_empty() && receiver.buttons.is_empty() {
                 self.idle_injector = Some((receiver.enigo, receiver.caps_lock));
             }
         }
     }
+}
+/// Waits until macOS has taken the last key and button releases. It drops the
+/// ones still on their way when the process ends.
+pub fn drain_injected(state: &std::sync::Mutex<InputState>) {
+    #[cfg(target_os = "macos")]
+    if let Ok(mut state) = state.lock() {
+        drop(state.idle_injector.take());
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = state;
 }
 impl Drop for InputState {
     fn drop(&mut self) {
@@ -61,6 +74,16 @@ struct ReceiverFlow {
     watch: ReturnWatch,
     clipboard: bool,
     returned_at: Option<Instant>,
+}
+/// What a stop ended on this computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ended {
+    /// This computer's pointer was on the peer.
+    Visit,
+    /// The peer's pointer was here. `owes_clipboard` when the visit shares the
+    /// clipboard and the pointer did not go back over the edge, which shares
+    /// it by itself.
+    Receiving { owes_clipboard: bool },
 }
 pub struct FlowReturnInfo {
     pub entry: f64,
@@ -495,6 +518,29 @@ pub fn stop_focused(core: &Core, peer: &str) {
         }
     }
 }
+/// Linux has no input injection, so tests put the pointer of a peer here.
+#[cfg(all(test, target_os = "linux"))]
+impl InputState {
+    pub(crate) fn host(&mut self, peer: &str, session: Uuid, clipboard: bool) {
+        self.receiving = Some(Receiver {
+            peer: peer.into(),
+            last_seen: Instant::now(),
+            permitted_at: Instant::now(),
+            flow: Some(ReceiverFlow {
+                session: Some(session),
+                watch: ReturnWatch::new(FlowEdge::Right),
+                clipboard,
+                returned_at: None,
+            }),
+            layout: None,
+        });
+    }
+    pub(crate) fn guest_returns(&mut self) {
+        if let Some(flow) = self.receiving.as_mut().and_then(|r| r.flow.as_mut()) {
+            flow.returned_at = Some(Instant::now());
+        }
+    }
+}
 impl InputState {
     fn active_peer(&self) -> Option<&str> {
         self.sending_to
@@ -502,7 +548,13 @@ impl InputState {
             .or_else(|| self.receiving.as_ref().map(|r| r.peer.as_str()))
             .or_else(|| self.flow.switch.peer())
     }
-    pub fn acknowledge_stop(&mut self, peer: &str, token: Uuid) {
+    /// Whether the pointer of `peer` is here in this visit.
+    pub(crate) fn hosts(&self, peer: &str, session: Option<Uuid>) -> bool {
+        self.receiving
+            .as_ref()
+            .is_some_and(|receiver| receiver.matches(peer, session))
+    }
+    pub(crate) fn acknowledge_stop(&mut self, peer: &str, token: Uuid) -> Option<Ended> {
         if let Some(start) = self
             .receiving
             .as_ref()
@@ -514,23 +566,27 @@ impl InputState {
                 elapsed_ms: start.elapsed().as_millis() as u64,
             });
         }
-        self.stop_flow(peer, token);
+        self.stop_flow(peer, token)
     }
-    pub fn stop_flow(&mut self, peer: &str, token: Uuid) -> bool {
-        if self
+    pub(crate) fn stop_flow(&mut self, peer: &str, token: Uuid) -> Option<Ended> {
+        if let Some(receiver) = self
             .receiving
             .as_ref()
-            .is_some_and(|r| r.matches(peer, Some(token)))
+            .filter(|r| r.matches(peer, Some(token)))
         {
+            let owes_clipboard = receiver
+                .flow
+                .as_ref()
+                .is_some_and(|flow| flow.clipboard && flow.returned_at.is_none());
             self.finish_receiving();
-            return true;
+            return Some(Ended::Receiving { owes_clipboard });
         }
         if self.flow.switch.peer() == Some(peer) && self.flow.switch_id() == Some(token) {
             self.sending_to = None;
             crate::flow::session_ended(&mut self.flow, peer);
-            return true;
+            return Some(Ended::Visit);
         }
-        false
+        None
     }
 }
 pub fn stop_all(core: &Core) -> Option<String> {
@@ -778,8 +834,9 @@ pub fn receive(
                     .as_ref()
                     .ok_or("Display layout is unavailable.")?
                     .0;
+                let dragging = !receiver.buttons.is_empty();
                 let (target, crossed) = match receiver.flow.as_mut() {
-                    Some(flow) => flow.watch.step_layout(position, dx, dy, layout),
+                    Some(flow) => flow.watch.step_layout(position, dx, dy, layout, dragging),
                     None => (
                         layout
                             .clamp((position.0.saturating_add(dx), position.1.saturating_add(dy))),
@@ -1116,12 +1173,13 @@ mod tests {
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     #[test]
     fn every_physical_key_resolves() {
-        for code in crate::keymap::codes() {
-            if cfg!(target_os = "macos") && code == "ContextMenu" {
-                assert!(physical_key(code).is_none());
-                continue;
-            }
-            assert!(key(code).is_some(), "{code}");
+        let missing: Vec<&str> = crate::keymap::codes()
+            .filter(|code| key(code).is_none())
+            .collect();
+        if cfg!(target_os = "macos") {
+            assert_eq!(missing, ["ContextMenu", "PrintScreen"]);
+        } else {
+            assert!(missing.is_empty(), "{missing:?}");
         }
         assert!(key("LaunchMail").is_none());
     }

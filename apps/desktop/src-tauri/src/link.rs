@@ -6,7 +6,10 @@ pub const RICH_CLIPBOARD: u32 = 5;
 pub const PNG_CLIPBOARD: u32 = 6;
 /// Windows sends its toggle bit with Flow keys for the Mac injector.
 pub const CAPS_LOCK_SYNC: u32 = 7;
-pub const PROTOCOL: u32 = CAPS_LOCK_SYNC;
+/// Automatic clipboard shares say whether the copy is new, and text that does
+/// not fit one message is streamed.
+pub const CLIPBOARD_FOLLOWS: u32 = 8;
+pub const PROTOCOL: u32 = CLIPBOARD_FOLLOWS;
 pub const PROBING: u32 = 2;
 pub const PROBE_INTERVAL: Duration = Duration::from_secs(1);
 pub const TIE_BREAK: Duration = Duration::from_millis(1500);
@@ -50,6 +53,9 @@ pub struct Reconnect {
     pub next_at: Option<Instant>,
     pub in_flight: bool,
     pub last_error: Option<String>,
+    /// Something changed while an attempt was under way: how long to wait
+    /// before starting over once that one has failed.
+    kicked: Option<Duration>,
 }
 impl Reconnect {
     pub fn idle(&self) -> bool {
@@ -61,7 +67,9 @@ impl Reconnect {
         }
     }
     pub fn kick(&mut self, now: Instant, extra: Duration) {
-        if !self.in_flight {
+        if self.in_flight {
+            self.kicked = Some(extra);
+        } else {
             self.attempt = 0;
             self.next_at = Some(now + extra);
         }
@@ -78,7 +86,9 @@ impl Reconnect {
     pub fn failed(&mut self, backoff: &Backoff, now: Instant, jitter: f64, error: String) {
         self.in_flight = false;
         self.last_error = Some(error);
-        if self.attempt >= backoff.fast_attempts {
+        if let Some(extra) = self.kicked.take() {
+            self.kick(now, extra);
+        } else if self.attempt >= backoff.fast_attempts {
             self.next_at = Some(now + Duration::from_secs(60));
         } else {
             self.next_at = Some(now + backoff.delay(self.attempt + 1, jitter));
@@ -126,6 +136,25 @@ pub fn jitter() -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_network_during_an_attempt_still_restarts_the_attempts() {
+        let backoff = Backoff::default();
+        let now = Instant::now();
+        // The peer was away long enough for the slow, once-a-minute attempts.
+        let mut link = Reconnect {
+            attempt: backoff.fast_attempts,
+            next_at: Some(now),
+            ..Reconnect::default()
+        };
+        assert!(link.take_due(now));
+        // This computer joins the peer's network while that attempt still tries the old one.
+        link.kick(now, Duration::ZERO);
+        let now = now + Duration::from_secs(5);
+        link.failed(&backoff, now, 0.5, "Connection timed out.".into());
+        let wait = link.retry_in(now).unwrap();
+        assert!(wait <= Duration::from_secs(2), "next attempt in {wait:?}");
+    }
 
     #[test]
     fn backoff_schedule_is_exponential_capped_and_jittered() {

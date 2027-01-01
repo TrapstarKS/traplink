@@ -17,7 +17,9 @@ import { Brand, EmptyState, NativeNotice, StatusBadge } from "@/components/commo
 import { useDesktop } from "@/lib/use-desktop";
 import { InputConsentPrompt } from "@/components/InputConsentPrompt";
 import { messageFrom, nativeCommand, type DesktopSnapshot, type Settings } from "@/lib/bridge";
+import { appVisibility } from "@/lib/app-visibility";
 import { checkOnStartup, requestUpdatesFocus } from "@/lib/updater";
+import { whenVisible } from "@/lib/window-visibility";
 import { Connections } from "@/pages/Connections";
 
 const Account = lazy(() => import("@/pages/Account").then(module => ({ default: module.Account }), failedPage));
@@ -117,12 +119,14 @@ export default function App() {
 
   useEffect(() => { document.documentElement.dataset.hydrated = "1"; }, []);
   useEffect(() => {
+    const stop = new AbortController();
     const timer = window.setTimeout(() => {
+      // TrapLink can start hidden in the tray, where nobody would see the notice before it expires.
       void checkOnStartup().then(update => {
-        if (update) toast("Update available", { description: `TrapLink ${update.version} is ready to download.`, duration: 15000, action: { label: "Open Preferences", onClick: () => { requestUpdatesFocus(); navigate("preferences"); } } });
+        if (update) whenVisible(appVisibility, () => toast("Update available", { description: `TrapLink ${update.version} is ready to download.`, duration: 15000, action: { label: "Open Preferences", onClick: () => { requestUpdatesFocus(); navigate("preferences"); } } }), stop.signal);
       });
     }, 3000);
-    return () => window.clearTimeout(timer);
+    return () => { window.clearTimeout(timer); stop.abort(); };
   }, [navigate]);
   useEffect(() => { document.getElementById("main-content")?.focus({ preventScroll: true }); }, [page]);
 
@@ -202,7 +206,8 @@ export default function App() {
     <CommandMenu open={palette} onOpenChange={setPalette} desktop={desktop} theme={theme} onNavigate={navigate} onRequest={request} onTheme={changeTheme} onHelp={() => setHelp(true)} />
     <HelpDialog open={help} onOpenChange={setHelp} />
     {desktop.native ? <InputConsentPrompt onAnswered={() => void desktop.refresh(true)} /> : null}
-    <Toaster position="bottom-right" theme={theme} richColors closeButton />
+    {/* A modal dialog turns off pointer events on the page; toasts on top of it stay clickable. */}
+    <Toaster position="bottom-right" theme={theme} richColors closeButton style={{ pointerEvents: "auto" }} />
   </TooltipProvider>;
 }
 

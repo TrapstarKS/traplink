@@ -4,7 +4,28 @@ use std::{
     time::Duration,
 };
 
-#[derive(Clone)]
+/// Another app has the clipboard open. It passes on its own, so it is worth
+/// another try.
+pub(crate) const OCCUPIED: &str = "Another application is using the clipboard.";
+pub(crate) const UNAVAILABLE: &str = "The system clipboard is unavailable.";
+
+/// A read gives up quickly: whoever needs the copy asks again.
+const READ_RETRIES_MS: &[u64] = &[15, 30, 60];
+/// A write is the last step of a transfer that would otherwise start over, so
+/// it waits about a second for the app that has the clipboard open.
+const WRITE_RETRIES_MS: &[u64] = &[15, 30, 60, 120, 240, 480];
+
+/// What became of a write.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Written {
+    /// The content is on the clipboard, with the change counter that belongs
+    /// to it where the platform has one.
+    Done(Option<u64>),
+    /// The clipboard holds a newer copy, which stays.
+    KeptNewer,
+}
+
+#[derive(Clone, PartialEq)]
 pub(crate) enum Content {
     Text(String),
     Files(Vec<std::path::PathBuf>),
@@ -32,6 +53,11 @@ pub(crate) struct Memory {
     changes: u64,
     /// Counts reads, so tests can prove that a read was skipped.
     reads: usize,
+    /// How many of the next reads and writes find the clipboard open elsewhere.
+    occupied: usize,
+    /// The next read moves the counter, see `read_with_counters`.
+    on_demand: bool,
+    when_free: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Clipboard {
@@ -51,6 +77,50 @@ impl Clipboard {
             let mut memory = memory.lock().unwrap();
             memory.formats = formats;
             memory.changes += 1;
+            memory.on_demand = false;
+        }
+    }
+
+    /// Adds the formats without moving the counter, as macOS does.
+    #[cfg(test)]
+    pub(crate) fn fill(&self, formats: Vec<Content>) {
+        if let Self::Memory(memory) = self {
+            memory.lock().unwrap().formats = formats;
+        }
+    }
+
+    /// Offers formats that the app renders when they are read.
+    #[cfg(test)]
+    pub(crate) fn offer_on_demand(&self, formats: Vec<Content>) {
+        self.offer(formats);
+        if let Self::Memory(memory) = self {
+            memory.lock().unwrap().on_demand = true;
+        }
+    }
+
+    /// The first format, without counting as a read.
+    #[cfg(test)]
+    pub(crate) fn peek(&self) -> Option<Content> {
+        match self {
+            Self::Memory(memory) => memory.lock().unwrap().formats.first().cloned(),
+            Self::Native(_) => None,
+        }
+    }
+
+    /// Runs `then` once the app that has the clipboard open lets go.
+    #[cfg(test)]
+    pub(crate) fn when_free(&self, then: impl FnOnce() + Send + 'static) {
+        if let Self::Memory(memory) = self {
+            memory.lock().unwrap().when_free = Some(Box::new(then));
+        }
+    }
+
+    /// Makes the next `times` reads and writes fail as if another app had the
+    /// clipboard open.
+    #[cfg(test)]
+    pub(crate) fn occupy(&self, times: usize) {
+        if let Self::Memory(memory) = self {
+            memory.lock().unwrap().occupied = times;
         }
     }
 
@@ -73,34 +143,44 @@ impl Clipboard {
         }
     }
 
-    /// `read_with_sequence` without the counter.
+    /// Whether the clipboard holds nothing at all, as after a password manager
+    /// cleared it. A copy cannot be lost by replacing that.
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Native(_) => native_is_empty(),
+            #[cfg(test)]
+            Self::Memory(memory) => memory.lock().is_ok_and(|memory| memory.formats.is_empty()),
+        }
+    }
+
+    /// `read_with_counters` without the counters.
     #[cfg(test)]
     pub(crate) async fn read(
         &self,
         rich: bool,
         text_limit: usize,
     ) -> Result<Option<Content>, String> {
-        self.read_with_sequence(rich, text_limit)
+        self.read_with_counters(rich, text_limit)
             .await
             .map(|(content, _)| content)
     }
 
-    /// Reads the one format TrapLink will send, plus the change counter that
-    /// belongs to it. `rich` peers accept files and images, and `text_limit`
-    /// is the longest text they accept. The counter is `None` when the
-    /// platform has none or the clipboard changed while it was read.
-    pub(crate) async fn read_with_sequence(
+    /// Reads the one format TrapLink will send, plus the change counter from
+    /// before and after. `rich` peers accept files and images, and
+    /// `text_limit` is the longest text they accept. The counter moves when
+    /// an app copies in between, but also when the app that copied renders the
+    /// format only now, as Office does.
+    pub(crate) async fn read_with_counters(
         &self,
         rich: bool,
         text_limit: usize,
-    ) -> Result<(Option<Content>, Option<u64>), String> {
+    ) -> Result<(Option<Content>, Option<(u64, u64)>), String> {
         match self {
             Self::Native(handle) => {
-                access_native(handle.clone(), move |clipboard| {
+                access_native(handle.clone(), READ_RETRIES_MS, move |clipboard| {
                     let before = native_sequence();
                     let content = read_native(clipboard, rich, text_limit)?;
-                    let sequence = before.filter(|_| native_sequence() == before);
-                    Ok((content, sequence))
+                    Ok((content, before.zip(native_sequence())))
                 })
                 .await
             }
@@ -108,9 +188,13 @@ impl Clipboard {
             Self::Memory(memory) => {
                 let mut memory = memory.lock().map_err(|_| "Clipboard unavailable.")?;
                 memory.reads += 1;
+                memory.pass()?;
+                let before = memory.changes;
+                memory.changes += u64::from(std::mem::take(&mut memory.on_demand));
+                let counters = Some((before, memory.changes));
                 let formats = &memory.formats;
                 if let Some(files) = formats.iter().find(|c| matches!(c, Content::Files(_))) {
-                    return Ok((Some(files.clone()), Some(memory.changes)));
+                    return Ok((Some(files.clone()), counters));
                 }
                 let text = formats.iter().find_map(|c| match c {
                     Content::Text(text) if !text.is_empty() => Some(text.clone()),
@@ -122,41 +206,94 @@ impl Clipboard {
                         .find(|c| matches!(c, Content::Image { .. }))
                         .cloned())
                 })
-                .map(|content| (content, Some(memory.changes)))
+                .map(|content| (content, counters))
                 .map_err(|_| "Clipboard unavailable.".into())
             }
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn write(&self, content: Content) -> Result<(), String> {
+        self.write_unless(content, |_| Ok(false)).await.map(|_| ())
+    }
+
+    /// Replaces the clipboard unless `newer` says that it took a newer copy.
+    /// `newer` gets the change counter just before every attempt: an app that
+    /// holds the clipboard open is often putting that newer copy there. It can
+    /// also refuse, as the permission may be gone by the time the app lets go.
+    pub(crate) async fn write_unless(
+        &self,
+        content: Content,
+        newer: impl Fn(Option<u64>) -> Result<bool, String> + Send + 'static,
+    ) -> Result<Written, String> {
         if matches!(&content, Content::Text(text) if text.is_empty()) {
-            return Ok(());
+            return Ok(Written::Done(self.sequence()));
         }
         match self {
             Self::Native(handle) => {
-                access_native(handle.clone(), move |clipboard| match &content {
-                    Content::Text(text) => clipboard.set_text(text.as_str()),
-                    Content::Files(paths) => clipboard.set().file_list(paths),
-                    Content::Image {
-                        width,
-                        height,
-                        rgba,
-                    } => clipboard.set_image(arboard::ImageData {
-                        width: *width,
-                        height: *height,
-                        bytes: rgba.as_slice().into(),
-                    }),
+                // Set once an attempt emptied the clipboard and then failed.
+                let mut emptied = None;
+                access_native(handle.clone(), WRITE_RETRIES_MS, move |clipboard| {
+                    let now = native_sequence();
+                    let cleared_here = emptied.is_some() && emptied == now;
+                    match newer(now) {
+                        Err(refusal) => return Ok(Err(refusal)),
+                        Ok(true) if !cleared_here && !native_is_empty() => {
+                            return Ok(Ok(Written::KeptNewer));
+                        }
+                        Ok(_) => {}
+                    }
+                    match &content {
+                        Content::Text(text) => clipboard.set_text(text.as_str()),
+                        Content::Files(paths) => {
+                            // On Windows, arboard only adds the files to what
+                            // is there. Apps that take text would go on
+                            // pasting the old text.
+                            clipboard.clear()?;
+                            emptied = native_sequence();
+                            clipboard.set().file_list(paths)
+                        }
+                        Content::Image {
+                            width,
+                            height,
+                            rgba,
+                        } => clipboard.set_image(arboard::ImageData {
+                            width: *width,
+                            height: *height,
+                            bytes: rgba.as_slice().into(),
+                        }),
+                    }?;
+                    Ok(Ok(Written::Done(native_sequence())))
                 })
-                .await
+                .await?
             }
             #[cfg(test)]
             Self::Memory(memory) => {
                 let mut memory = memory.lock().map_err(|_| "Clipboard unavailable.")?;
+                memory.pass()?;
+                if newer(Some(memory.changes))? && !memory.formats.is_empty() {
+                    return Ok(Written::KeptNewer);
+                }
                 memory.formats = vec![content];
                 memory.changes += 1;
-                Ok(())
+                memory.on_demand = false;
+                Ok(Written::Done(Some(memory.changes)))
             }
         }
+    }
+}
+
+#[cfg(test)]
+impl Memory {
+    fn pass(&mut self) -> Result<(), String> {
+        if self.occupied > 0 {
+            self.occupied -= 1;
+            return Err(OCCUPIED.into());
+        }
+        if let Some(then) = self.when_free.take() {
+            then();
+        }
+        Ok(())
     }
 }
 
@@ -197,6 +334,21 @@ fn native_sequence() -> Option<u64> {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn native_sequence() -> Option<u64> {
     None
+}
+#[cfg(windows)]
+fn native_is_empty() -> bool {
+    unsafe { windows_sys::Win32::System::DataExchange::CountClipboardFormats() == 0 }
+}
+#[cfg(target_os = "macos")]
+fn native_is_empty() -> bool {
+    use objc2_app_kit::NSPasteboard;
+    NSPasteboard::generalPasteboard()
+        .types()
+        .is_none_or(|types| types.is_empty())
+}
+#[cfg(not(any(windows, target_os = "macos")))]
+fn native_is_empty() -> bool {
+    false
 }
 
 /// Compresses a copied picture for a peer. Fast PNG keeps screenshots at a
@@ -282,6 +434,9 @@ fn choose(
         Ok(Some(text)) if !rich || text.len() <= text_limit => {
             return Ok(Some(Content::Text(text)))
         }
+        // The text is there, only not readable right now. Spreadsheets offer
+        // a picture of the cells too, which is not what the user copied.
+        Err(Error::ClipboardOccupied) => return Err(Error::ClipboardOccupied),
         text => text,
     };
     match image() {
@@ -304,11 +459,12 @@ fn optional_text(result: Result<String, Error>) -> Result<Option<String>, Error>
 
 async fn access_native<T: Send + 'static>(
     handle: Arc<Mutex<Option<SystemClipboard>>>,
+    retries_ms: &'static [u64],
     mut operation: impl FnMut(&mut SystemClipboard) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, String> {
     tokio::task::spawn_blocking(move || {
         let mut slot = handle.lock().map_err(|_| "Clipboard unavailable.")?;
-        retry_occupied(|| {
+        retry_occupied(retries_ms, || {
             let clipboard = match slot.as_mut() {
                 Some(clipboard) => clipboard,
                 None => slot.insert(SystemClipboard::new()?),
@@ -316,9 +472,9 @@ async fn access_native<T: Send + 'static>(
             operation(clipboard)
         })
         .map_err(|error| match error {
-            Error::ClipboardOccupied => "Another application is using the clipboard.",
+            Error::ClipboardOccupied => OCCUPIED,
             Error::ConversionFailure => "The clipboard text could not be converted.",
-            _ => "The system clipboard is unavailable.",
+            _ => UNAVAILABLE,
         })
     })
     .await
@@ -326,10 +482,13 @@ async fn access_native<T: Send + 'static>(
     .map_err(str::to_owned)
 }
 
-fn retry_occupied<T>(mut operation: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
-    for delay_ms in [15, 30, 60] {
+fn retry_occupied<T>(
+    retries_ms: &[u64],
+    mut operation: impl FnMut() -> Result<T, Error>,
+) -> Result<T, Error> {
+    for delay_ms in retries_ms {
         match operation() {
-            Err(Error::ClipboardOccupied) => std::thread::sleep(Duration::from_millis(delay_ms)),
+            Err(Error::ClipboardOccupied) => std::thread::sleep(Duration::from_millis(*delay_ms)),
             result => return result,
         }
     }
@@ -514,9 +673,9 @@ mod tests {
         clipboard.write(Content::Text("a".into())).await.unwrap();
         clipboard.offer(vec![picture()]);
         assert_eq!(clipboard.sequence(), Some(2));
-        let (content, sequence) = clipboard.read_with_sequence(true, 8).await.unwrap();
+        let (content, sequence) = clipboard.read_with_counters(true, 8).await.unwrap();
         assert!(matches!(content, Some(Content::Image { .. })));
-        assert_eq!(sequence, Some(2));
+        assert_eq!(sequence, Some((2, 2)));
         assert_eq!(clipboard.reads(), 1);
         // Writing nothing leaves the clipboard and its counter alone.
         clipboard.write(Content::Text(String::new())).await.unwrap();
@@ -538,17 +697,77 @@ mod tests {
         let after = clipboard.sequence().unwrap();
         assert!(after > before, "{before} -> {after}");
         let (content, sequence) = clipboard
-            .read_with_sequence(false, usize::MAX)
+            .read_with_counters(false, usize::MAX)
             .await
             .unwrap();
         assert!(matches!(content, Some(Content::Text(read)) if read == text));
-        assert_eq!(sequence, Some(after));
+        assert_eq!(sequence, Some((after, after)));
+
+        // Files replace the text instead of joining it.
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("copied.txt");
+        std::fs::write(&file, "copied").unwrap();
+        let written = clipboard
+            .write_unless(
+                Content::Files(vec![file]),
+                move |now| Ok(now != Some(after)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(written, Written::Done(clipboard.sequence()));
+        assert!(matches!(
+            clipboard.read(true, usize::MAX).await.unwrap(),
+            Some(Content::Files(paths)) if paths.len() == 1
+        ));
+        assert!(matches!(
+            SystemClipboard::new().unwrap().get_text(),
+            Err(Error::ContentNotAvailable)
+        ));
+        // A copy that is already here stays.
+        let kept = clipboard
+            .write_unless(Content::Text("older".into()), |_| Ok(true))
+            .await
+            .unwrap();
+        assert_eq!(kept, Written::KeptNewer);
+    }
+
+    /// Another program keeps the clipboard open for a few tenths of a second.
+    /// Run it like the test above.
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "replaces the system clipboard"]
+    async fn native_clipboard_write_outlasts_a_program_that_holds_it() {
+        use windows_sys::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
+        let clipboard = Clipboard::native();
+        clipboard
+            .write(Content::Text("before".into()))
+            .await
+            .unwrap();
+        let (opened, wait) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || unsafe {
+            // A window owner makes this a different opener than the write.
+            let window = windows_sys::Win32::UI::WindowsAndMessaging::GetDesktopWindow();
+            assert_ne!(OpenClipboard(window), 0);
+            opened.send(()).unwrap();
+            std::thread::sleep(Duration::from_millis(400));
+            CloseClipboard();
+        });
+        wait.recv().unwrap();
+        clipboard
+            .write(Content::Text("after".into()))
+            .await
+            .unwrap();
+        holder.join().unwrap();
+        assert!(matches!(
+            clipboard.read(true, usize::MAX).await.unwrap(),
+            Some(Content::Text(text)) if text == "after"
+        ));
     }
 
     #[test]
     fn occupied_clipboard_retries_then_recovers() {
         let mut attempts = 0;
-        let result = retry_occupied(|| {
+        let result = retry_occupied(READ_RETRIES_MS, || {
             attempts += 1;
             if attempts == 1 {
                 Err(Error::ClipboardOccupied)
@@ -560,10 +779,28 @@ mod tests {
         assert_eq!(attempts, 2);
     }
 
+    /// Each format is read by opening the clipboard again, so another app can
+    /// get in between.
+    #[test]
+    fn text_that_is_occupied_for_a_moment_is_not_replaced_by_its_picture() {
+        let mut attempts = 0;
+        let content = retry_occupied(READ_RETRIES_MS, || {
+            attempts += 1;
+            let text = match attempts {
+                1 => Err(Error::ClipboardOccupied),
+                _ => Ok("cells".to_string()),
+            };
+            choose(optional_text(text), true, usize::MAX, || {
+                Ok(Some(picture()))
+            })
+        });
+        assert!(matches!(content, Ok(Some(Content::Text(text))) if text == "cells"));
+    }
+
     #[test]
     fn contention_has_a_bound_and_permanent_errors_return_immediately() {
         let mut attempts = 0;
-        let result = retry_occupied::<()>(|| {
+        let result = retry_occupied::<()>(READ_RETRIES_MS, || {
             attempts += 1;
             Err(Error::ClipboardOccupied)
         });
@@ -571,7 +808,7 @@ mod tests {
         assert_eq!(attempts, 4);
 
         let mut attempts = 0;
-        let result = retry_occupied::<()>(|| {
+        let result = retry_occupied::<()>(READ_RETRIES_MS, || {
             attempts += 1;
             Err(Error::ClipboardNotSupported)
         });

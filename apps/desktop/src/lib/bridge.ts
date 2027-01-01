@@ -118,6 +118,9 @@ export function discardCloudBackupDownload(): Promise<void> {
 
 export function messageFrom(error: unknown): string {
   const text = typeof error === "string" ? error : error instanceof Error ? error.message : "";
+  // The rules below replace the whole message, so keep which computer missed the copy.
+  const copy = /^The last copy did not reach (.+?): (.+)$/s.exec(text);
+  if (copy) return `The last copy didn't reach ${copy[1]}. ${messageFrom(copy[2])}`;
   const known: Array<[RegExp, string]> = [
     [/sign-in expired or was revoked/i, "This computer's sign-in expired or was revoked. Sign in again."],
     [/no longer on your account/i, "This device is no longer on your account. Refresh the list."],
@@ -141,6 +144,7 @@ export function messageFrom(error: unknown): string {
     [/requires HID\+\+ 2|HID\+\+ 1.0/i, "This keyboard uses an HID++ version that doesn't support this control."],
     [/receiver|Unifying|Bolt receiver/i, "This receiver doesn't support direct configuration in this version. Connect a compatible keyboard directly over USB or Bluetooth and try again."],
     [/HID\+\+.*(?:not supported|unsupported)|unsupported.*HID\+\+|function inversion.*(?:not supported|unsupported)|does not support.*Fn/i, "This device doesn't report support for configuring Fn keys through TrapLink."],
+    [/^Cannot reach peer/i, "Couldn't reach the other computer. Open TrapLink there and make sure both computers are on the same network, then try again."],
     // Network and session timeouts must match before the generic device timeout below.
     [/Connection timed out\. Confirm both computers|Connection attempt timed out/i, "Couldn't connect in time. Confirm both computers are on the same network and the firewall allows TrapLink."],
     [/Input control timed out/i, "The control session ended. Start control again."],
@@ -160,7 +164,14 @@ export function messageFrom(error: unknown): string {
     [/Peer disconnected|Peer is not connected|not connected to peer/i, "The other computer is disconnected. Reconnect it to continue."],
     [/File sharing requires the global switch/i, "Turn on Files in Preferences and allow files for this pair on both computers."],
     [/Clipboard sharing requires the global switch/i, "Turn on Clipboard in Preferences and allow text for this pair on both computers."],
-    [/Clipboard text exceeds 24 KiB/i, "The text exceeds the 24 KiB limit. Copy a shorter selection or send a file."],
+    [/Clipboard text exceeds 24 KiB/i, "The text exceeds the 24 KiB limit of the TrapLink version on the other computer. Update it there, copy a shorter selection or send a file."],
+    [/Clipboard text exceeds 16 MiB/i, "The text exceeds the 16 MiB limit. Copy a shorter selection or send a file."],
+    [/Another application is using the clipboard/i, "Another app is keeping the clipboard busy. If this continues, close clipboard managers and copy again."],
+    [/clipboard is changing/i, "An app is still changing the clipboard. Copy again if this continues."],
+    [/Clipboard has no supported content/i, "Copy text, an image or files first, then try again."],
+    [/Cannot open copied file/i, "TrapLink couldn't open the copied files. To share a folder, compress it and copy the compressed file."],
+    [/sharing its clipboard right now|clipboard transfer is finishing|copy is still on its way to this computer/i, "Another copy is still on its way between these computers. Try again in a moment."],
+    [/Peer did not acknowledge the request/i, "The other computer didn't answer in time. Check that it is awake and on the same network."],
     [/Input requires the global switch/i, "The other computer hasn't allowed mouse and keyboard from this computer yet."],
     [/Input permission was declined/i, "The other computer declined mouse and keyboard control. Try again in 30 seconds."],
     [/permission request for this computer is already waiting/i, "A permission request is already waiting for an answer on the other computer."],

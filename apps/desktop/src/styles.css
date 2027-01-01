@@ -147,6 +147,8 @@
   .flow-timings > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 5px; min-width: 0; }
   .flow-timings dt { color: hsl(var(--muted-foreground)); overflow-wrap: anywhere; }
   .flow-timings dd { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .flow-copy { display: flex; align-items: center; gap: 6px; font-size: 13px; line-height: 1.5; color: hsl(var(--muted-foreground)); overflow-wrap: anywhere; }
+  .flow-copy > svg { flex: none; width: 14px; height: 14px; }
   .flow-settings { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 16px 20px; align-items: start; }
   .flow-settings > [data-slot="field"] { min-width: 0; gap: 6px; }
   .flow-settings > [data-slot="field"]:first-child { grid-row: span 2; }
@@ -253,6 +255,7 @@
   .account-details h2 { font-size: 16px; font-weight: 600; overflow-wrap: anywhere; }
   .account-details p { color: hsl(var(--muted-foreground)); font-size: 13px; margin-top: 4px; overflow-wrap: anywhere; }
   .login-code { display: flex; align-items: center; justify-content: space-between; width: 100%; padding: 12px 16px; border: 1px solid hsl(var(--border)); border-radius: var(--radius); background: hsl(var(--muted)); }
+  .login-address { display: flex; align-items: center; flex-wrap: wrap; column-gap: 4px; }
   .login-code strong { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 24px; letter-spacing: 3px; }
   .login-pending { display: flex; align-items: center; gap: 8px; font-size: 13px; }
   .login-pending svg { width: 14px; height: 14px; }

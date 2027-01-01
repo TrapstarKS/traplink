@@ -17,6 +17,7 @@ use uuid::Uuid;
 
 pub const AUTOSTART_ARG: &str = "--autostart";
 const HINT_MARKER: &str = "tray-hint-shown";
+const LAST_VERSION: &str = "last-version";
 /// The tray stop runs the full emergency stop, which also turns remapping off.
 const STOP_LABEL: &str = "Emergency stop (input and remapping)";
 const RETURN_LABEL: &str = "Return control";
@@ -34,6 +35,19 @@ where
     args.into_iter()
         .skip(1)
         .any(|arg| arg.as_ref() == AUTOSTART_ARG)
+}
+
+/// Whether this is the first start of `version` here. The updater starts the
+/// new version with the arguments of the old one, so `--autostart` alone would
+/// hide the window of someone who just pressed Update.
+pub fn first_start_of(version: &str, directory: &std::path::Path) -> bool {
+    let marker = directory.join(LAST_VERSION);
+    if std::fs::read_to_string(&marker).is_ok_and(|last| last == version) {
+        return false;
+    }
+    let _ = std::fs::create_dir_all(directory);
+    let _ = std::fs::write(marker, version);
+    true
 }
 
 pub fn keep_running_on_close(start_on_login: bool, flow_active: bool, remap_running: bool) -> bool {
@@ -70,24 +84,58 @@ pub fn show_main<R: Runtime>(app: &AppHandle<R>) {
     }
 }
 
-pub fn autostart_enabled<R: Runtime>(app: &AppHandle<R>) -> bool {
-    app.autolaunch().is_enabled().unwrap_or(false)
-}
-
-pub fn set_autostart<R: Runtime>(app: &AppHandle<R>, enabled: bool) -> Result<bool, String> {
-    let launcher = app.autolaunch();
-    let current = launcher.is_enabled().unwrap_or(false);
-    if current != enabled {
-        let result = if enabled {
-            launcher.enable()
-        } else {
-            launcher.disable()
-        };
-        result.map_err(|e| format!("Cannot change start on login: {e}"))?;
-    }
-    launcher
+pub fn autostart_enabled<R: Runtime>(app: &AppHandle<R>) -> Result<bool, String> {
+    app.autolaunch()
         .is_enabled()
         .map_err(|e| format!("Cannot read start on login: {e}"))
+}
+
+/// Returns what the system has after a save that wants `wanted`.
+pub fn save_autostart<R: Runtime>(
+    app: &AppHandle<R>,
+    stored: bool,
+    wanted: bool,
+) -> Result<bool, String> {
+    settle_autostart(
+        stored,
+        wanted,
+        || autostart_enabled(app),
+        |enabled| {
+            let launcher = app.autolaunch();
+            let result = if enabled {
+                launcher.enable()
+            } else {
+                launcher.disable()
+            };
+            result.map_err(|e| format!("Cannot change start on login: {e}"))
+        },
+    )
+}
+/// Someone may have turned the app off in the system's list of startup apps.
+/// Only a change of the switch itself writes there, never another setting.
+fn settle_autostart(
+    stored: bool,
+    wanted: bool,
+    read: impl Fn() -> Result<bool, String>,
+    change: impl FnOnce(bool) -> Result<(), String>,
+) -> Result<bool, String> {
+    if stored == wanted {
+        return Ok(read().unwrap_or(stored));
+    }
+    if read().unwrap_or(!wanted) != wanted {
+        change(wanted)?;
+    }
+    let enabled = read()?;
+    if enabled == wanted {
+        return Ok(enabled);
+    }
+    // Windows accepts the change without an error and keeps the old state.
+    Err(if wanted {
+        "The system keeps TrapLink from starting at login. Allow it in the system's startup apps, then try again."
+    } else {
+        "TrapLink still starts at login, because it was turned on while running as administrator. Quit TrapLink, open it once as administrator and turn this off there."
+    }
+    .into())
 }
 
 pub fn notify_hidden_once<R: Runtime>(app: &AppHandle<R>, core: &Core) {
@@ -495,6 +543,50 @@ pub fn install_tray<R: Runtime>(app: &AppHandle<R>, core: Arc<Core>) -> tauri::R
 mod tests {
     use super::*;
     use crate::model::{FlowEdge, FlowMode};
+
+    #[test]
+    fn the_window_shows_once_after_an_update() {
+        let folder = tempfile::tempdir().unwrap();
+        let directory = folder.path().join("not-created-yet");
+        assert!(first_start_of("0.1.15", &directory));
+        assert!(!first_start_of("0.1.15", &directory));
+        assert!(first_start_of("0.1.16", &directory));
+        assert!(!first_start_of("0.1.16", &directory));
+    }
+
+    #[test]
+    fn only_the_switch_itself_changes_the_startup_apps() {
+        let run = |stored, wanted, system: Result<bool, String>, obeys: bool| {
+            let system = std::cell::RefCell::new(system);
+            let writes = std::cell::Cell::new(0);
+            let result = settle_autostart(
+                stored,
+                wanted,
+                || system.borrow().clone(),
+                |enabled| {
+                    writes.set(writes.get() + 1);
+                    if obeys {
+                        *system.borrow_mut() = Ok(enabled);
+                    }
+                    Ok(())
+                },
+            );
+            (result, writes.get())
+        };
+        // Turned off in the Task Manager, then any other setting was saved.
+        assert_eq!(run(true, true, Ok(false), true), (Ok(false), 0));
+        assert_eq!(run(false, false, Ok(true), true), (Ok(true), 0));
+        assert_eq!(run(true, true, Err("busy".into()), true), (Ok(true), 0));
+        // The user moved the switch.
+        assert_eq!(run(false, true, Ok(false), true), (Ok(true), 1));
+        assert_eq!(run(true, false, Ok(true), true), (Ok(false), 1));
+        assert_eq!(run(true, false, Ok(false), true), (Ok(false), 0));
+        // Windows said yes and kept the entry an administrator made.
+        let (error, writes) = run(true, false, Ok(true), false);
+        assert!(error.unwrap_err().contains("administrator") && writes == 1);
+        let (error, writes) = run(false, true, Ok(false), false);
+        assert!(!error.unwrap_err().contains("administrator") && writes == 1);
+    }
 
     #[test]
     fn autostart_flag_is_exact_and_ignores_the_executable_path() {

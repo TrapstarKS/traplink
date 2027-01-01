@@ -164,6 +164,8 @@ pub struct Core {
     pub clipboard: crate::clipboard::Clipboard,
     /// What each peer already holds, so Flow does not send the same clipboard again.
     pub clipboard_sync: crate::network::ClipboardLedger,
+    /// Keeps the computer that has control up to date with this one's copy.
+    pub clipboard_follow: crate::network::ClipboardFollow,
     pub consent: Mutex<crate::consent::ConsentState>,
     pub client: reqwest::Client,
     pub local_ipv4: AddressCache,
@@ -204,6 +206,7 @@ impl Core {
             input: Mutex::new(Default::default()),
             clipboard: crate::clipboard::Clipboard::in_memory(),
             clipboard_sync: Default::default(),
+            clipboard_follow: Default::default(),
             consent: Mutex::new(Default::default()),
             client: reqwest::Client::new(),
             local_ipv4: AddressCache::new(Arc::new(probe_private_ipv4)),
@@ -251,6 +254,7 @@ impl Core {
             input: Mutex::new(Default::default()),
             clipboard: crate::clipboard::Clipboard::native(),
             clipboard_sync: Default::default(),
+            clipboard_follow: Default::default(),
             consent: Mutex::new(Default::default()),
             client,
             local_ipv4: AddressCache::new(Arc::new(probe_private_ipv4)),
@@ -304,6 +308,13 @@ impl Core {
             if let Some(t) = transfers.iter_mut().find(|t| t.id == id) {
                 t.status = status.into();
             }
+        }
+    }
+    /// Drops a copy that gave way to a newer one. Nothing failed, so the list
+    /// has nothing to report.
+    pub fn forget_transfer(&self, id: &str) {
+        if let Ok(mut transfers) = self.transfers.lock() {
+            transfers.retain(|t| t.id != id);
         }
     }
     /// This computer's LAN addresses with the current port, from the cache in `local_ipv4`.

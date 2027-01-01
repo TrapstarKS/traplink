@@ -876,6 +876,25 @@ pub(crate) fn holds_key(id: u32) -> bool {
     };
     try_engine().is_none_or(|engine| engine.holds(Source::Key(id)))
 }
+/// Whether remapping turns this physical key into something else. Counts as
+/// changed when the engine is busy, so callers never press the wrong key.
+#[cfg(target_os = "windows")]
+pub(crate) fn changes_key(id: u32) -> bool {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(slot) = u16::try_from(id).ok().and_then(|id| Source::Key(id).slot()) else {
+        return true;
+    };
+    try_engine().is_none_or(|engine| engine.table.slots[slot] != Action::Pass)
+}
+#[cfg(target_os = "windows")]
+pub(crate) fn send_key(id: u32, down: bool) {
+    if let Ok(id) = u16::try_from(id) {
+        let key = KeyOut { id, vk: 0 };
+        platform::send(std::iter::once(Synth { key, down }));
+    }
+}
 #[cfg(target_os = "windows")]
 pub(crate) fn desktop_switched() {
     if !ACTIVE.load(Ordering::Acquire) {

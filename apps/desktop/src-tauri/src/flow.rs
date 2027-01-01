@@ -304,7 +304,7 @@ impl ReturnWatch {
         dy: i32,
         bounds: Bounds,
     ) -> ((i32, i32), Option<f64>) {
-        self.step_layout(position, dx, dy, &Layout::single(bounds))
+        self.step_layout(position, dx, dy, &Layout::single(bounds), false)
     }
     pub fn step_layout(
         &mut self,
@@ -312,9 +312,16 @@ impl ReturnWatch {
         dx: i32,
         dy: i32,
         layout: &Layout,
+        dragging: bool,
     ) -> ((i32, i32), Option<f64>) {
         let target = (position.0.saturating_add(dx), position.1.saturating_add(dy));
         let clamped = layout.clamp_from(target, position);
+        // A drag cannot go on across computers. Leaving would drop the window
+        // or end the selection the user is still making.
+        if dragging {
+            self.push = 0;
+            return (clamped, None);
+        }
         match layout.outer_edge_overshoot_from(self.edge, target, position) {
             Some(overshoot) if overshoot > 0 => {
                 self.push = self.push.saturating_add(overshoot);
@@ -465,6 +472,17 @@ pub fn ll_scan(scan_code: u32) -> u32 {
         scan_code
     }
 }
+/// Scan code and extended flag of a Windows low-level keyboard event as the
+/// key tables know them. Windows reports right Shift as an extended key, and
+/// Print Screen with Alt held under a scan code of its own.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn ll_key(scan_code: u32, extended: bool) -> (u32, bool) {
+    match (scan_code, extended) {
+        (0x36, true) => (0x36, false),
+        (0x54, false) => (0x37, true),
+        _ => (ll_scan(scan_code), extended),
+    }
+}
 /// Button index of a Windows X button event: XBUTTON1 (back) is 3 and
 /// XBUTTON2 (forward) is 4, so each keeps its own pressed state.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -534,6 +552,12 @@ pub enum Captured {
     CaptureStale {
         session: Option<Uuid>,
     },
+    /// Windows shows another desktop, such as the one after Ctrl+Alt+Del. Its
+    /// mouse and keyboard are this computer's.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    DesktopSwitched {
+        session: Option<Uuid>,
+    },
     HookReinstalled {
         removed: bool,
         session: Option<Uuid>,
@@ -563,6 +587,8 @@ pub struct CaptureLogic {
     anchor: (i32, i32),
     buttons: ButtonTracker,
     keys: KeyTracker,
+    /// What the peer has to get before the event `handle` returned.
+    chord: Vec<InputEvent>,
     wheel: (i32, i32),
     pub swap_command_control: bool,
 }
@@ -664,16 +690,45 @@ impl CaptureLogic {
         for id in MODIFIER_IDS {
             if self.keys.held(id) && !down(id) {
                 self.keys.forget_local(id);
+                if self.keys.unmirror(id) {
+                    self.chord.extend(self.key_event(id, false));
+                }
             }
         }
     }
-    /// The input desktop changed (secure desktop, lock or UAC). Releases made
-    /// there never reach the hook, so local presses are forgotten. A key that
-    /// is still held comes back with its next auto-repeat.
+    /// Starts a visit with the modifiers the system reports, where the system
+    /// knows them wherever their presses went. One held through the end of the
+    /// last visit belongs to this computer from here on.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn use_system_modifiers(&mut self, down: &[u32]) {
+        for id in down {
+            self.keys.take_home(*id);
+        }
+        self.sync_local_modifiers(|id| down.contains(&id));
+        self.adopt_local_keys(down.iter().copied());
+    }
+    /// The events to send before the one `handle` returned.
+    #[cfg_attr(not(any(target_os = "windows", target_os = "macos")), allow(dead_code))]
+    pub fn take_chord(&mut self) -> Vec<InputEvent> {
+        std::mem::take(&mut self.chord)
+    }
+    /// Ctrl and Shift that are still held after the visit. The local system
+    /// never saw them go down, so Ctrl+C there and V here would type a V.
+    /// Alt and the Windows key open menus on their own, so they stay out.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    pub fn forget_local_input(&mut self) {
-        self.keys.forget_all_local();
-        self.buttons.forget_all_local();
+    pub fn take_shortcut_keys_home(&mut self, wanted: impl Fn(u32) -> bool) -> Vec<u32> {
+        [0x1D, 0x11D, 0x2A, 0x36]
+            .into_iter()
+            .filter(|id| wanted(*id) && self.keys.take_home(*id))
+            .collect()
+    }
+    /// The input desktop changed (secure desktop, lock or UAC). Releases made
+    /// there never reach the hook, so every press is forgotten. A key that is
+    /// still held comes back with its next auto-repeat.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn forget_input(&mut self) {
+        self.keys.forget_all();
+        self.buttons.forget_all();
     }
     fn key_event(&self, id: u32, down: bool) -> Option<InputEvent> {
         if id >= 0x200 {
@@ -723,6 +778,7 @@ impl CaptureLogic {
         self.anchor = anchor;
         self.keys.begin();
         self.buttons.begin();
+        self.chord.clear();
         self.wheel = (0, 0);
     }
     pub fn end_forwarding(&mut self, peer: &str) -> Vec<InputEvent> {
@@ -794,12 +850,25 @@ impl CaptureLogic {
                     }
                 }
                 match route {
+                    // A modifier from before the visit that a shortcut there
+                    // used. It is up on both computers now.
+                    Route::Local if forwarding && !down && self.keys.unmirror(id) => (
+                        Verdict::Pass,
+                        self.key_event(id, false).map(Captured::Event),
+                    ),
                     Route::Local => (Verdict::Pass, None),
                     Route::Drop => (Verdict::Swallow, None),
-                    Route::Forward => (
-                        Verdict::Swallow,
-                        self.key_event(id, down).map(Captured::Event),
-                    ),
+                    Route::Forward => {
+                        let event = self.key_event(id, down);
+                        if event.is_some() && down && pressed::forwards_repeat(id) {
+                            for modifier in MODIFIER_IDS {
+                                if self.keys.mirror(modifier) {
+                                    self.chord.extend(self.key_event(modifier, true));
+                                }
+                            }
+                        }
+                        (Verdict::Swallow, event.map(Captured::Event))
+                    }
                 }
             }
             RawEvent::Button { index, down } => {
@@ -939,6 +1008,14 @@ impl FlowState {
     }
     fn matches_session(&self, peer: &str, session: Uuid) -> bool {
         self.switch.peer() == Some(peer) && self.switch_id() == Some(session)
+    }
+    /// Whether the pointer is on `peer` in this visit.
+    pub(super) fn is_on(&self, peer: &str, session: Uuid) -> bool {
+        self.forwarding() == Some(peer) && self.switch_id() == Some(session)
+    }
+    /// The same, and the clipboard goes along.
+    pub(super) fn shares_clipboard(&self, peer: &str, session: Uuid) -> bool {
+        self.is_on(peer, session) && self.peers.get(peer).is_some_and(|config| config.clipboard)
     }
     pub(super) fn begin_switch(
         &mut self,
@@ -1129,6 +1206,9 @@ pub fn returned(
         );
         state.sending_to = None;
         platform::place_cursor(peer, edge, entry);
+        // The hooks answer the keys this presses, so give the lock back first.
+        drop(state);
+        platform::bring_shortcut_keys_home();
         // The reader sends Stop directly on this connection. Receiver
         // teardown releases every injected key and button in that visit.
         return Ok(true);
@@ -1338,6 +1418,13 @@ async fn handle_capture(
             session,
             entry,
         } => end(core, &peer, session, Some(entry), None).await,
+        Captured::DesktopSwitched { session } => {
+            if let Some((peer, token)) =
+                forwarding(core, id).filter(|(_, token)| Some(*token) == session)
+            {
+                end(core, &peer, token, None, None).await
+            }
+        }
         Captured::CaptureStale { session } => {
             if let Some((peer, token)) =
                 forwarding(core, id).filter(|(_, token)| Some(*token) == session)
@@ -1806,9 +1893,10 @@ async fn complete_start(
     }) else {
         return;
     };
+    let stay = crate::network::set_off(&core, peer, session);
     let result = tokio::time::timeout(
         Duration::from_secs(3),
-        crate::network::flow_start_on(&link, session, config.edge, entry, config.clipboard),
+        crate::network::flow_start_on(&link, session, config.edge, entry, config.clipboard, stay),
     )
     .await
     .unwrap_or_else(|_| Err("timeout: the other computer did not confirm Flow.".into()))
@@ -1870,6 +1958,7 @@ async fn complete_start(
         }
     };
     if !started {
+        crate::network::stay_ended(&core);
         // A missing acknowledgement can leave a receiver active. A negative
         // acknowledgement, such as a busy legacy peer, did not start a visit.
         if receiver_may_have_started {
@@ -1879,7 +1968,11 @@ async fn complete_start(
         return;
     }
     if config.clipboard && crate::network::clipboard_permitted(&core, peer) {
-        crate::network::share_clipboard_on_switch(core.clone(), peer.to_string());
+        crate::network::follow_clipboard(
+            core.clone(),
+            peer.to_string(),
+            crate::network::Departure::Visit(session),
+        );
     }
 }
 
@@ -1887,6 +1980,7 @@ async fn end(core: &Core, peer: &str, session: Uuid, entry: Option<f64>, error: 
     let Ok(_transition) = transition(core).await else {
         return;
     };
+    let returned = entry.is_some();
     let (visit, releases) = {
         let Ok(mut state) = core.input.lock() else {
             return;
@@ -1914,6 +2008,10 @@ async fn end(core: &Core, peer: &str, session: Uuid, entry: Option<f64>, error: 
         }
         (visit, releases)
     };
+    if returned {
+        platform::bring_shortcut_keys_home();
+    }
+    crate::network::control_came_home(core);
     release_remote(core, peer, visit, releases).await;
 }
 
@@ -1958,6 +2056,8 @@ pub struct FlowStatus {
     pub links: HashMap<String, FlowLinkStatus>,
     pub capture: Option<CaptureStatus>,
     pub saved: HashMap<String, FlowPeerStatus>,
+    /// The last copy that went to or came from each computer by itself.
+    pub copies: HashMap<String, crate::network::CopyStatus>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -2069,6 +2169,7 @@ pub fn status(core: &Core) -> FlowStatus {
             .unwrap_or_default(),
         capture,
         saved,
+        copies: core.clipboard_follow.copies(),
     }
 }
 
@@ -2105,10 +2206,14 @@ pub async fn configure(
         if let Err(error) = forget_saved(core, peer) {
             core.warning(error);
         }
+        crate::network::sharing_ended(core, peer);
         return Ok(status(core));
     }
     let config = FlowConfig::new(edge, mode, delay_ms, block_while_button, clipboard)?;
     arm(core, peer, config, false)?;
+    if !clipboard {
+        crate::network::sharing_ended(core, peer);
+    }
     if let Err(error) = save(core, peer, config) {
         core.warning(format!(
             "Flow is on, but it could not be saved for the next launch: {error}"
@@ -2126,10 +2231,14 @@ fn arm(core: &Arc<Core>, peer: &str, config: FlowConfig, restoring: bool) -> Res
     if !connected && !restoring {
         return Err("Connect to this computer before turning on Flow.".into());
     }
-    if !restoring && config.clipboard && !crate::network::clipboard_permitted(core, peer) {
-        return Err("To copy and paste between computers, turn on clipboard sharing in Settings and allow it for this computer.".into());
-    }
+    let may_share = crate::network::clipboard_permitted(core, peer);
     let mut state = core.input.lock().map_err(|_| "Input lock unavailable.")?;
+    // Turning sharing on needs the permission. A setup that already shares is
+    // only paused without it, so its edge can still change.
+    let shared = state.flow.peers.get(peer).is_some_and(|c| c.clipboard);
+    if config.clipboard && !restoring && !shared && !may_share {
+        return Err("To copy and paste between computers, turn on Clipboard in Preferences and allow it for this computer in Permissions.".into());
+    }
     if state
         .flow
         .peers
@@ -2429,6 +2538,7 @@ mod platform {
     pub fn take_moves() -> (i32, i32) {
         super::MOVES.take()
     }
+    pub fn bring_shortcut_keys_home() {}
     pub fn reinstall() {}
     pub fn capture_status() -> Option<CaptureStatus> {
         None
@@ -2438,7 +2548,7 @@ mod platform {
 #[cfg(target_os = "windows")]
 mod win {
     use super::{
-        ll_scan, x_button_index, Bounds, CaptureLogic, CaptureStatus, Captured, FlowEdge,
+        ll_key, x_button_index, Bounds, CaptureLogic, CaptureStatus, Captured, FlowEdge,
         HookHealth, RawEvent, Verdict, EDGE_INSET_PX,
     };
     use crate::screen::{self, Layout};
@@ -2623,6 +2733,19 @@ mod win {
             }
         }
     }
+    /// Presses Ctrl and Shift here if they are still held after the visit.
+    /// The hooks answer every injected key, so no lock may be held.
+    pub fn bring_shortcut_keys_home() {
+        let keys =
+            with_logic(|logic| logic.take_shortcut_keys_home(|id| !crate::remap::changes_key(id)));
+        for id in keys.unwrap_or_default() {
+            crate::remap::send_key(id, true);
+            // Released before the press got here: nobody else will lift it.
+            if with_logic(|logic| logic.keys.held(id)) != Some(true) {
+                crate::remap::send_key(id, false);
+            }
+        }
+    }
     pub fn reinstall() {
         let thread = THREAD_ID.load(Ordering::SeqCst);
         if thread != 0 {
@@ -2710,6 +2833,13 @@ mod win {
             }
             Some(Captured::Event(event)) => {
                 if let Some(session) = logic.session {
+                    for event in logic.take_chord() {
+                        let _ = tx.send(Captured::Forwarded {
+                            session,
+                            event,
+                            caps_lock: None,
+                        });
+                    }
                     let caps_lock = match &event {
                         crate::model::InputEvent::Key { key, down: true }
                             if !logic.sent_caps_lock || key == "CapsLock" =>
@@ -2824,18 +2954,18 @@ mod win {
             let info = &*(lparam as *const KBDLLHOOKSTRUCT);
             let message = wparam as u32;
             if matches!(message, WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP) {
-                let extended = info.flags & LLKHF_EXTENDED != 0;
+                let (scan, extended) = ll_key(info.scanCode, info.flags & LLKHF_EXTENDED != 0);
                 let down = info.flags & LLKHF_UP == 0;
                 let injected = info.flags & LLKHF_INJECTED != 0;
                 let event = RawEvent::Key {
-                    scan: ll_scan(info.scanCode),
+                    scan,
                     extended,
                     down,
                 };
                 let flow = handle(event, injected);
                 let remap = !injected
                     && crate::remap::hook_key(
-                        info.scanCode,
+                        scan,
                         extended,
                         down,
                         FORWARDING.load(Ordering::SeqCst),
@@ -2859,7 +2989,17 @@ mod win {
         _: u32,
         _: u32,
     ) {
-        with_logic(|logic| logic.forget_local_input());
+        if let Some(ctx) = CTX.lock().ok().as_deref_mut().and_then(Option::as_mut) {
+            // The keys that opened it are down on the peer, and only the end
+            // of the visit releases them there.
+            if FORWARDING.load(Ordering::SeqCst) {
+                set_forwarding(false);
+                let _ = ctx.tx.send(Captured::DesktopSwitched {
+                    session: ctx.logic.session,
+                });
+            }
+            ctx.logic.forget_input();
+        }
         crate::remap::desktop_switched();
     }
     unsafe fn install_desktop_hook() -> HWINEVENTHOOK {
@@ -3283,6 +3423,63 @@ mod win {
             MOUSE_HOOKED.load(Ordering::SeqCst) == expected
         }
 
+        /// Ctrl went down on the peer and is still held when the pointer
+        /// comes back. Current peers return through `returned`, only those
+        /// before protocol 4 through the controller and `end`.
+        #[tokio::test]
+        async fn ctrl_comes_home_from_every_peer() {
+            use crate::flow::{returned, SwitchEvent};
+            let ctrl_here = |scoped: bool| async move {
+                let directory = tempfile::tempdir().unwrap();
+                let core = crate::state::Core::for_test(directory.path().to_path_buf(), 48372);
+                let (tx, _captured) = tokio::sync::mpsc::unbounded_channel();
+                *CTX.lock().unwrap() = Some(HookCtx {
+                    logic: CaptureLogic::default(),
+                    tx,
+                    layout: current_layout().unwrap(),
+                });
+                let (outgoing, _packets) = tokio::sync::mpsc::channel(8);
+                let (cancel, _) = tokio::sync::watch::channel(false);
+                let link = crate::network::Session::new(outgoing, cancel, uuid::Uuid::new_v4());
+                let token = {
+                    let mut state = core.input.lock().unwrap();
+                    let token = state
+                        .flow
+                        .begin_switch("peer", FlowEdge::Left, Instant::now(), link.into())
+                        .unwrap();
+                    state.sending_to = Some("peer".into());
+                    assert!(state.flow.switch.apply(SwitchEvent::Started {
+                        peer: "peer".into(),
+                        ok: true,
+                    }));
+                    token
+                };
+                with_logic(|logic| {
+                    logic.start_forwarding((0, 0));
+                    logic.session = Some(token);
+                });
+                set_forwarding(true);
+                let ctrl = RawEvent::Key {
+                    scan: 0x1D,
+                    extended: false,
+                    down: true,
+                };
+                heartbeat();
+                assert!(handle(ctrl, false), "the peer gets Ctrl");
+                if scoped {
+                    assert!(returned(&core, "peer", Some(token), 0.5).unwrap());
+                } else {
+                    crate::flow::end(&core, "peer", token, Some(0.5), None).await;
+                }
+                let home = with_logic(|logic| logic.keys.local_down(0x1D)).unwrap();
+                crate::remap::send_key(0x1D, false);
+                *CTX.lock().unwrap() = None;
+                home
+            };
+            assert!(ctrl_here(false).await, "peer before protocol 4");
+            assert!(ctrl_here(true).await, "current peer");
+        }
+
         /// Installs real low-level hooks (they pass every event on) and shares
         /// the hook thread with any test that arms Flow, so it runs only on
         /// request, alone: `cargo test the_mouse_hook_follows -- --ignored`.
@@ -3525,9 +3722,16 @@ mod tests {
     async fn delayed_start_ack_respects_the_physical_cursor_and_releases_a_cancelled_receiver() {
         let layout = Layout::single(screen());
         for retreat in [true, false] {
-            let directory = tempfile::tempdir().unwrap();
-            let core = Core::for_test(directory.path().to_path_buf(), 48372);
-            let mode = config(FlowEdge::Right, FlowMode::Edge, 0, true);
+            let (_directory, core, peer) = saved_fixture();
+            {
+                let mut data = core.data.lock().unwrap();
+                data.settings.clipboard_enabled = true;
+                data.peers[0].peer.permissions.clipboard = true;
+            }
+            let mode = FlowConfig {
+                clipboard: true,
+                ..config(FlowEdge::Right, FlowMode::Edge, 0, true)
+            };
             let hit = Instant::now();
             let logic = Arc::new(std::sync::Mutex::new(armed_logic(mode.edge)));
             let sample = |x, y| RawEvent::Move {
@@ -3542,6 +3746,10 @@ mod tests {
             let (outgoing, mut packets) = tokio::sync::mpsc::channel(4);
             let (cancel, _) = tokio::sync::watch::channel(false);
             let link = Arc::new(Session::new(outgoing, cancel, Uuid::new_v4()));
+            core.sessions
+                .lock()
+                .unwrap()
+                .insert(peer.clone(), link.clone());
             let (notifications, _events) = unbounded_channel();
             let controller = Uuid::new_v4();
             let token = {
@@ -3551,11 +3759,11 @@ mod tests {
                     tx: notifications,
                     hook: platform::HookThread,
                 });
-                state.flow.peers.insert("peer".into(), mode);
-                state.sending_to = Some("peer".into());
+                state.flow.peers.insert(peer.clone(), mode);
+                state.sending_to = Some(peer.clone());
                 state
                     .flow
-                    .begin_switch("peer", mode.edge, hit, link)
+                    .begin_switch(&peer, mode.edge, hit, link)
                     .unwrap()
             };
             let source = logic.clone();
@@ -3563,15 +3771,15 @@ mod tests {
             let pending = tokio::spawn(complete_start(
                 core.clone(),
                 controller,
-                "peer".into(),
+                peer.clone(),
                 token,
                 mode,
                 0.5,
-                move |_, peer, at| {
+                move |_, _, at| {
                     Ok(source
                         .lock()
                         .unwrap()
-                        .still_at_crossing(peer, at, &source_layout, None))
+                        .still_at_crossing("peer", at, &source_layout, None))
                 },
             ));
             let request = packets.recv().await.unwrap();
@@ -3588,20 +3796,34 @@ mod tests {
             );
             request.result.unwrap().send(Ok(())).unwrap();
             pending.await.unwrap();
-            let state = core.input.lock().unwrap();
-            assert!(state.flow.last_error.is_none());
+            // The app that copies is slower than the pointer.
+            let copied = crate::clipboard::Content::Text("copied late".into());
+            core.clipboard.write(copied).await.unwrap();
+            {
+                let state = core.input.lock().unwrap();
+                assert!(state.flow.last_error.is_none());
+                assert_eq!(state.flow.last_handoff.is_none(), retreat);
+                assert_eq!(state.busy(), !retreat);
+                let on = (!retreat).then_some(peer.as_str());
+                assert_eq!(state.flow.forwarding(), on);
+            }
             if retreat {
-                assert_eq!(state.flow.switch, Switch::Local);
-                assert!(!state.busy());
-                assert!(state.flow.last_handoff.is_none());
                 let stop = packets.try_recv().unwrap().message;
                 assert!(
                     matches!(stop, Wire::Flow { session, packet: FlowPacket::Stop } if session == token)
                 );
-            } else {
-                assert_eq!(state.flow.forwarding(), Some("peer"));
-                assert!(state.flow.last_handoff.is_some());
+                // The pointer stayed, and so does the copy.
+                tokio::time::sleep(Duration::from_millis(300)).await;
                 assert!(packets.try_recv().is_err());
+            } else {
+                assert!(packets.try_recv().is_err());
+                let shared = tokio::time::timeout(Duration::from_secs(2), packets.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    matches!(shared.message, Wire::Clipboard { text, .. } if text == "copied late")
+                );
             }
         }
     }
@@ -3818,7 +4040,8 @@ mod tests {
                         key: code.into(),
                         down: true,
                     };
-                    let typeable = !(cfg!(target_os = "macos") && code == "ContextMenu");
+                    let typeable = !(cfg!(target_os = "macos")
+                        && ["ContextMenu", "PrintScreen"].contains(&code));
                     assert_eq!(crate::input::validate(&event).is_ok(), typeable, "{code}");
                 }
             }
@@ -4026,6 +4249,9 @@ mod tests {
         );
     }
 
+    fn button(index: u8, down: bool) -> RawEvent {
+        RawEvent::Button { index, down }
+    }
     fn key(scan: u32, extended: bool, down: bool) -> RawEvent {
         RawEvent::Key {
             scan,
@@ -4292,13 +4518,214 @@ mod tests {
             logic.handle(esc, false, true, s, now),
             (Verdict::Pass, Some(Captured::Emergency))
         );
-        // Desktop switch: only the local presses are forgotten.
+    }
+
+    /// Ctrl+Alt+Del while controlling the peer: Ctrl and Alt went to the
+    /// peer, their releases go to the secure desktop and never reach the hook.
+    #[test]
+    fn a_desktop_switch_leaves_no_key_held() {
+        let s = &Layout::single(screen());
+        let now = Instant::now();
+        let mut logic = armed_logic(FlowEdge::Right);
+        logic.handle(key(0x2A, false, true), false, false, s, now);
+        logic.start_forwarding((960, 540));
+        logic.handle(key(0x1D, false, true), false, true, s, now);
+        logic.handle(key(0x38, false, true), false, true, s, now);
+        logic.handle(button(0, true), false, true, s, now);
+        // Once on the way there and once on the way back.
+        logic.forget_input();
+        logic.forget_input();
+        assert!(logic.end_forwarding("peer").is_empty());
+        assert_eq!(
+            logic.handle(key(0x01, false, true), false, false, s, now),
+            (Verdict::Pass, None),
+            "Esc alone must not run the emergency stop"
+        );
+        assert!(logic.take_shortcut_keys_home(|_| true).is_empty());
+        assert!(!logic.buttons.any_held());
+    }
+
+    /// The keys that `events` leave down on the peer, in order.
+    fn held_there(logic: &mut CaptureLogic, down: &mut Vec<String>, event: RawEvent) -> Verdict {
+        let layout = Layout::single(screen());
+        let (verdict, out) = logic.handle(event, false, true, &layout, Instant::now());
+        let main = match out {
+            Some(Captured::Event(event)) => Some(event),
+            _ => None,
+        };
+        for event in logic.take_chord().into_iter().chain(main) {
+            if let InputEvent::Key { key, down: pressed } = event {
+                assert_eq!(down.contains(&key), !pressed, "{key} twice");
+                down.retain(|held| *held != key);
+                if pressed {
+                    down.push(key);
+                }
+            }
+        }
+        verdict
+    }
+
+    /// Ctrl+C here, cross with Ctrl still held, then V on the other computer.
+    #[test]
+    fn a_shortcut_works_across_the_edge_with_the_modifier_still_held() {
+        let s = &Layout::single(screen());
+        let now = Instant::now();
+        let mut logic = armed_logic(FlowEdge::Right);
+        for event in [
+            key(0x1D, false, true),
+            key(0x2E, false, true),
+            key(0x2E, false, false),
+        ] {
+            let local = logic.handle(event, false, false, s, now);
+            assert_eq!(local, (Verdict::Pass, None));
+        }
+        // What begin_forwarding does while the system reports Ctrl down. It
+        // also reports a left Alt that only remapping holds.
+        logic.start_forwarding((960, 540));
+        logic.adopt_local_keys([0x1D, 0x38]);
+        let mut there = vec![];
+        // A click, the wheel or the Ctrl of a Ctrl edge alone sends nothing.
+        held_there(&mut logic, &mut there, button(0, true));
+        held_there(&mut logic, &mut there, button(0, false));
+        assert!(there.is_empty());
+        held_there(&mut logic, &mut there, key(0x2F, false, true));
+        assert_eq!(there, ["ControlLeft", "KeyV"]);
+        held_there(&mut logic, &mut there, key(0x2F, false, false));
+        held_there(&mut logic, &mut there, key(0x2F, false, true));
+        held_there(&mut logic, &mut there, key(0x2F, false, false));
+        // The release counts on both computers.
+        let release = held_there(&mut logic, &mut there, key(0x1D, false, false));
+        assert_eq!(release, Verdict::Pass);
+        assert!(there.is_empty());
+        // From here on Ctrl is an ordinary key of the visit.
+        held_there(&mut logic, &mut there, key(0x1D, false, true));
+        assert_eq!(there, ["ControlLeft"]);
+    }
+
+    #[test]
+    fn a_mirrored_modifier_ends_with_the_visit() {
+        let s = &Layout::single(screen());
+        let now = Instant::now();
         let mut logic = armed_logic(FlowEdge::Right);
         logic.handle(key(0x1D, false, true), false, false, s, now);
         logic.start_forwarding((960, 540));
-        logic.handle(key(0x38, false, true), false, true, s, now);
-        logic.forget_local_input();
-        assert!(!logic.key_held(0x1D, false) && logic.key_held(0x38, false));
+        let mut there = vec![];
+        held_there(&mut logic, &mut there, key(0x2F, false, true));
+        let released = logic.end_forwarding("peer");
+        assert_eq!(
+            released,
+            ["KeyV", "ControlLeft"].map(|key| InputEvent::Key {
+                key: key.into(),
+                down: false
+            })
+        );
+        // It was pressed here, and so it is released here.
+        assert!(logic.take_shortcut_keys_home(|_| true).is_empty());
+        assert_eq!(
+            logic.handle(key(0x1D, false, false), false, false, s, now),
+            (Verdict::Pass, None)
+        );
+        // The system lost track of it, for example on another desktop.
+        logic.handle(key(0x1D, false, true), false, false, s, now);
+        logic.start_forwarding((960, 540));
+        there.clear();
+        held_there(&mut logic, &mut there, key(0x2F, false, true));
+        logic.sync_local_modifiers(|_| false);
+        held_there(&mut logic, &mut there, key(0x2F, false, false));
+        assert!(there.is_empty());
+    }
+
+    /// The tap missed the release of Command: it was disabled, or the screen
+    /// was locked with Control+Command+Q. The system reports nothing down.
+    #[test]
+    fn a_modifier_the_mac_no_longer_holds_is_not_pressed_on_the_peer() {
+        let s = &Layout::single(screen());
+        let now = Instant::now();
+        let mut logic = armed_logic(FlowEdge::Right);
+        logic.swap_command_control = true;
+        logic.handle(key(0x5B, true, true), false, false, s, now);
+        logic.start_forwarding((960, 540));
+        logic.use_system_modifiers(&[]);
+        let mut there = vec![];
+        held_there(&mut logic, &mut there, key(0x1E, false, true));
+        assert_eq!(there, ["KeyA"]);
+    }
+
+    /// Command+C on one computer, through this Mac and on to the next with
+    /// Command held all the time, then V.
+    #[test]
+    fn a_modifier_held_across_two_visits_reaches_the_second_computer() {
+        let s = &Layout::single(screen());
+        let now = Instant::now();
+        let mut logic = armed_logic(FlowEdge::Right);
+        logic.swap_command_control = true;
+        logic.start_forwarding((960, 540));
+        // Command and C on the first computer.
+        logic.handle(key(0x5B, true, true), false, true, s, now);
+        logic.handle(key(0x2E, false, true), false, true, s, now);
+        logic.handle(key(0x2E, false, false), false, true, s, now);
+        logic.end_forwarding("peer");
+        logic.start_forwarding((960, 540));
+        logic.use_system_modifiers(&[0x15B]);
+        let mut there = vec![];
+        held_there(&mut logic, &mut there, key(0x2F, false, true));
+        assert_eq!(there, ["ControlLeft", "KeyV"]);
+        held_there(&mut logic, &mut there, key(0x2F, false, false));
+        let release = held_there(&mut logic, &mut there, key(0x5B, true, false));
+        assert!(release == Verdict::Pass && there.is_empty());
+    }
+
+    /// Ctrl+C on the other computer, come back with Ctrl held, then V here.
+    #[test]
+    fn ctrl_and_shift_come_home_with_the_pointer() {
+        let s = &Layout::single(screen());
+        let now = Instant::now();
+        let mut logic = armed_logic(FlowEdge::Right);
+        logic.start_forwarding((960, 540));
+        for scan in [0x1D, 0x38, 0x2E] {
+            logic.handle(key(scan, false, true), false, true, s, now);
+        }
+        logic.end_forwarding("peer");
+        assert!(logic.take_shortcut_keys_home(|_| false).is_empty());
+        assert_eq!(logic.take_shortcut_keys_home(|_| true), [0x1D]);
+        // The local system gets the release of what it was told is down.
+        assert_eq!(
+            logic.handle(key(0x1D, false, false), false, false, s, now),
+            (Verdict::Pass, None)
+        );
+        assert_eq!(
+            logic.handle(key(0x38, false, false), false, false, s, now),
+            (Verdict::Swallow, None)
+        );
+    }
+
+    /// The keyboard layout tables mark right Shift as extended (kbdus.c:
+    /// `T36 | KBDEXT`), and Alt turns Print Screen into scan code 0x54.
+    #[test]
+    fn keys_that_windows_reports_unlike_the_tables_reach_the_remote() {
+        let s = &Layout::single(screen());
+        let now = Instant::now();
+        let mut logic = armed_logic(FlowEdge::Right);
+        logic.start_forwarding((960, 540));
+        for (scan_code, flag, name) in [
+            (0x36, true, "ShiftRight"),
+            (0x36, false, "ShiftRight"),
+            (0x37, true, "PrintScreen"),
+            (0x54, false, "PrintScreen"),
+            (0x37, false, "NumpadMultiply"),
+            (0x2A, false, "ShiftLeft"),
+        ] {
+            let (scan, extended) = ll_key(scan_code, flag);
+            for down in [true, false] {
+                assert_eq!(
+                    logic.handle(key(scan, extended, down), false, true, s, now),
+                    (Verdict::Swallow, key_out(name, down))
+                );
+            }
+        }
+        // AltGr's fake Ctrl and the PS/2 fake Shift stay what they are.
+        assert_eq!(ll_key(0x21D, false), (0x21D, false));
+        assert_eq!(ll_key(0x236, true), (0x236, true));
     }
 
     #[test]
@@ -4612,12 +5039,28 @@ mod tests {
     fn return_watch_uses_the_receivers_whole_layout() {
         let layout = mixed();
         let mut watch = ReturnWatch::new(FlowEdge::Right);
-        let (target, crossed) = watch.step_layout((0, 500), -40, 0, &layout);
+        let (target, crossed) = watch.step_layout((0, 500), -40, 0, &layout, false);
         assert_eq!((target, crossed), ((-40, 500), None));
-        let (target, crossed) = watch.step_layout((-2558, 500), -4, 0, &layout);
+        let (target, crossed) = watch.step_layout((-2558, 500), -4, 0, &layout, false);
         assert_eq!((target, crossed), ((-2560, 500), None));
-        let (_, crossed) = watch.step_layout((-2560, 500), -RETURN_PUSH_PX, 0, &layout);
+        let (_, crossed) = watch.step_layout((-2560, 500), -RETURN_PUSH_PX, 0, &layout, false);
         assert!(crossed.is_some());
+    }
+
+    /// Selecting text up to the start of the line pushes past the edge.
+    #[test]
+    fn a_drag_on_the_other_computer_stays_there() {
+        let layout = Layout::single(screen());
+        let mut watch = ReturnWatch::new(FlowEdge::Right);
+        let mut push =
+            |dragging| watch.step_layout((0, 500), 1 - RETURN_PUSH_PX, 0, &layout, dragging);
+        push(false);
+        for _ in 0..20 {
+            assert_eq!(push(true), ((0, 500), None));
+        }
+        // The button is up. What the drag pushed does not count.
+        assert_eq!(push(false), ((0, 500), None));
+        assert!(push(false).1.is_some());
     }
 
     #[test]
@@ -5001,7 +5444,7 @@ mod tests {
                 (-7, -7),
             ] {
                 for _ in 0..6 {
-                    let (next, crossed) = watch.step_layout(p, dx, dy, &layout);
+                    let (next, crossed) = watch.step_layout(p, dx, dy, &layout, false);
                     assert_eq!(crossed, None, "{name}: {p:?} by {dx},{dy}");
                     assert_eq!(layout.clamp(next), next, "{name}: stays on a monitor");
                     p = next;
@@ -5009,7 +5452,7 @@ mod tests {
             }
             let mut sweep = |p: &mut (i32, i32), dx: i32, dy: i32, steps: usize| {
                 for _ in 0..steps {
-                    let (next, crossed) = watch.step_layout(*p, dx, dy, &layout);
+                    let (next, crossed) = watch.step_layout(*p, dx, dy, &layout, false);
                     assert_eq!(crossed, None, "{name}: {p:?} by {dx},{dy}");
                     *p = next;
                 }
@@ -5047,7 +5490,7 @@ mod tests {
             let mut right = start;
             let mut returned = None;
             for _ in 0..4000 {
-                let (next, crossed) = watch.step_layout(right, 3, 1, &layout);
+                let (next, crossed) = watch.step_layout(right, 3, 1, &layout, false);
                 right = next;
                 if crossed.is_some() {
                     returned = crossed;
@@ -5121,16 +5564,16 @@ mod tests {
         assert_eq!(watch.edge, FlowEdge::Left);
         let mut p = (1511, 0);
         for _ in 0..10 {
-            let (next, crossed) = watch.step_layout(p, 0, -3, &layout);
+            let (next, crossed) = watch.step_layout(p, 0, -3, &layout, false);
             assert_eq!((next, crossed), ((1511, 0), None));
             p = next;
         }
-        let (next, crossed) = watch.step_layout(p, 0, 40, &layout);
+        let (next, crossed) = watch.step_layout(p, 0, 40, &layout, false);
         assert_eq!((next, crossed), ((1511, 40), None));
         let mut p = (0, 400);
         let mut crossed = None;
         for _ in 0..3 {
-            let step = watch.step_layout(p, -4, 0, &layout);
+            let step = watch.step_layout(p, -4, 0, &layout, false);
             p = step.0;
             crossed = crossed.or(step.1);
         }
